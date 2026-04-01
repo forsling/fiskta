@@ -3372,6 +3372,55 @@ def tests():
              tokens=["skip","9223372036854775808b"], input_file="-", stdin=b"X",
              expect=dict(exit=PARSE_EXIT)),  # Over INT64_MAX - should fail
 
+        # ---------- Bug: backward regex returns wrong match (review-findings §1) ----------
+        # Backward regex should return the match closest to the cursor (rightmost),
+        # not the earliest match.  The literal backward find (find-002) already tests
+        # this for plain strings; these are the regex equivalents.
+
+        # Two non-overlapping digit runs: backward from EOF must pick "456" (closest)
+        dict(id="bug-backward-regex-001-closest-match",
+             tokens=["skip","to","EOF","find:re","to","BOF",r"\d+","take","to","match-end"],
+             input_file="-", stdin=b"abc123def456",
+             expect=dict(stdout="456", exit=0)),
+
+        # Three word runs separated by dashes: backward from EOF must pick "ghi"
+        dict(id="bug-backward-regex-002-three-matches",
+             tokens=["skip","to","EOF","find:re","to","BOF",r"[a-z]+","take","to","match-end"],
+             input_file="-", stdin=b"abc-def-ghi",
+             expect=dict(stdout="ghi", exit=0)),
+
+        # Single match: backward should still find it (sanity check)
+        dict(id="bug-backward-regex-003-single-match",
+             tokens=["skip","to","EOF","find:re","to","BOF",r"\d+","take","to","match-end"],
+             input_file="-", stdin=b"abc123def",
+             expect=dict(stdout="123", exit=0)),
+
+        # Backward regex from end: two digit runs of different lengths
+        dict(id="bug-backward-regex-004-different-lengths",
+             tokens=["skip","to","EOF","find:re","to","BOF",r"\d+","take","to","match-end"],
+             input_file="-", stdin=b"xx12xx345xx",
+             expect=dict(stdout="345", exit=0)),
+
+        # Backward regex must preserve greedy resolution at same start position
+        dict(id="bug-backward-regex-005-greedy-not-truncated",
+             tokens=["skip","to","EOF","find:re","to","BOF","ab*","take","to","match-end"],
+             input_file="-", stdin=b"abbb",
+             expect=dict(stdout="abbb", exit=0)),
+
+        # ---------- Bug: arena sizing for print with many \c (review-findings §2) ----------
+        # Programs with enough \c cursor substitutions overflow the arena because
+        # the offset_pool is not included in the requirements calculation.
+
+        # 20 × \c in a single print — should succeed, not exit 11 (RESOURCE)
+        dict(id="bug-arena-cursor-001-many-cursor-subs",
+             tokens=["print", r"\c" * 20], input_file="-", stdin=b"x",
+             expect=dict(exit=0)),
+
+        # Same but with surrounding text to exercise the inline literal path fully
+        dict(id="bug-arena-cursor-002-cursor-with-text",
+             tokens=["skip","3b","print", "pos=" + r"\c " * 20], input_file="overlap.txt",
+             expect=dict(exit=0)),
+
     ]
 
 def main():
