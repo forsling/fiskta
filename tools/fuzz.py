@@ -260,6 +260,37 @@ def rand_string_token() -> str:
     s = s.strip(' \n\r\t')
     return s if s else 'x'
 
+def rand_print_token() -> str:
+    """Generate print/fail string tokens with escapes and dense cursor injection"""
+    mode = random.randint(1, 6)
+
+    if mode == 1:
+        return rand_string_token()
+
+    if mode == 2:
+        pieces = []
+        for _ in range(random.randint(1, 12)):
+            pieces.append(random.choice(['\\n', '\\t', '\\r', '\\0', '\\\\', '\\x00', '\\x41', 'X', ' ']))
+        return ''.join(pieces)
+
+    if mode == 3:
+        marks = random.randint(1, 24)
+        return '\\c' * marks
+
+    if mode == 4:
+        pieces = ['pos=']
+        for _ in range(random.randint(4, 18)):
+            pieces.append(random.choice(['\\c', ' ', '-', '\\n', '\\t']))
+        return ''.join(pieces)
+
+    if mode == 5:
+        pieces = []
+        for _ in range(random.randint(3, 16)):
+            pieces.append(random.choice(['A', 'B', '0', '\\x01', '\\x7F', '\\c']))
+        return ''.join(pieces)
+
+    return 'Cursor=' + ('\\c ' * random.randint(6, 20))
+
 def gen_random_regex() -> str:
     """Generate random regex pattern using all supported features"""
     complexity = random.choice(['simple', 'medium', 'complex', 'pathological'])
@@ -513,23 +544,68 @@ def rand_hex_string() -> str:
 
 # ========= Random operation generator =========
 
+def gen_at_location() -> str:
+    """Generate an 'at' location base"""
+    return random.choice(['match-start', 'match-end', 'line-start', 'line-end'])
+
+def gen_at_location_expr() -> str:
+    """Generate at-location expression with optional offset"""
+    loc = gen_at_location()
+    if random.random() < 0.3:
+        loc += rand_offset()
+    return loc
+
+def gen_find_args(pattern: str) -> list[str]:
+    """Generate args for find/find:re/find:bin including optional search boundary"""
+    args: list[str] = []
+    if random.random() < 0.4:
+        args.extend(['to', gen_location_expr()])
+    args.append(pattern)
+    return args
+
+def gen_skip_args() -> list[str]:
+    """Generate args for skip including skip-to forms"""
+    if random.random() < 0.35:
+        return ['to', gen_location_expr()]
+    return [rand_number() + rand_unit()]
+
+def gen_take_args() -> list[str]:
+    """Generate args for take including until/at forms"""
+    roll = random.random()
+    if roll < 0.35:
+        return [rand_signed_number() + rand_unit()]
+    if roll < 0.55:
+        return ['to', gen_location_expr()]
+    if roll < 0.72:
+        args = ['until', rand_string_token()]
+    elif roll < 0.88:
+        args = ['until:re', gen_random_regex()]
+    else:
+        args = ['until:bin', rand_hex_string()]
+
+    if random.random() < 0.4:
+        args.extend(['at', gen_at_location_expr()])
+    return args
+
+def gen_clear_args() -> list[str]:
+    """Generate args for clear"""
+    if random.random() < 0.4:
+        return ['view']
+    return [rand_name()]
+
 def gen_random_op() -> list[str]:
     """Generate a single random operation"""
     ops = [
-        ('find', lambda: [rand_string_token()]),
-        ('find:re', lambda: [gen_random_regex()]),
-        ('find:bin', lambda: [rand_hex_string()]),
-        ('skip', lambda: [rand_number() + rand_unit()]),
-        ('take', lambda: [rand_signed_number() + rand_unit()] if random.random() < 0.5 else
-                        (['until:re', gen_random_regex()] if random.random() < 0.4 else
-                         ['until', rand_string_token()] if random.random() < 0.5 else
-                         ['until:bin', rand_hex_string()] if random.random() < 0.5 else
-                         ['to', gen_location_expr()])),
+        ('find', lambda: gen_find_args(rand_string_token())),
+        ('find:re', lambda: gen_find_args(gen_random_regex())),
+        ('find:bin', lambda: gen_find_args(rand_hex_string())),
+        ('skip', gen_skip_args),
+        ('take', gen_take_args),
         ('label', lambda: [rand_name()]),
         ('view', lambda: [gen_location_expr(), gen_location_expr()]),
-        ('clear', lambda: ['view']),
-        ('print', lambda: [rand_string_token()]),
-        ('fail', lambda: [rand_string_token()]),
+        ('clear', gen_clear_args),
+        ('print', lambda: [rand_print_token()]),
+        ('fail', lambda: [rand_print_token()]),
     ]
 
     op, gen_args = random.choice(ops)
@@ -573,7 +649,7 @@ def gen_random_program(min_ops: int, max_ops: int) -> list[str]:
 
     return tokens
 
-# ========= Program mutations (13 types) =========
+# ========= Program mutations (15 types) =========
 
 def mutate_program(ops: list[str]) -> list[str]:
     """Apply 0-4 mutations to operation program (weighted distribution)"""
@@ -582,7 +658,7 @@ def mutate_program(ops: list[str]) -> list[str]:
     num_mutations = random.choices([0, 1, 2, 3, 4], weights=[20, 25, 25, 20, 10])[0]
 
     for _ in range(num_mutations):
-        mutation_type = random.randint(1, 13)
+        mutation_type = random.randint(1, 15)
 
         if mutation_type == 1 and mutated:
             # Replace size with extreme value
@@ -691,15 +767,36 @@ def mutate_program(ops: list[str]) -> list[str]:
             insert_pos = random.randint(0, len(mutated))
             mutated[insert_pos:insert_pos] = sequence
 
+        elif mutation_type == 14:
+            # Force a backward-search clause to exercise EOF->BOF logic
+            mutated = [
+                'skip', 'to', 'EOF',
+                random.choice(['find', 'find:re']),
+                'to', 'BOF',
+                random.choice([rand_string_token(), gen_random_regex()]),
+                'take', 'to', 'match-end',
+            ]
+
+        elif mutation_type == 15:
+            # Force dense cursor injection in print strings
+            replaced = False
+            for i in range(1, len(mutated)):
+                if mutated[i - 1] in ['print', 'fail']:
+                    mutated[i] = 'pos=' + ('\\c' * random.randint(16, 48))
+                    replaced = True
+                    break
+            if not replaced:
+                mutated.extend(['THEN', 'print', '\\c' * random.randint(16, 48)])
+
     return mutated
 
 
 def mutate_for_input_mismatch(ops: list[str], input_data: bytes) -> tuple[list[str], bytes]:
-    """Apply mutations that target pattern/input size mismatches (triggers BUG-1 type issues)"""
+    """Apply targeted mutations for high-risk parser/runtime combinations"""
     mutated_ops = ops.copy()
     mutated_input = input_data
 
-    mismatch_type = random.randint(1, 5)
+    mismatch_type = random.randint(1, 7)
 
     if mismatch_type == 1:
         # LONG PATTERN + SHORT INPUT (BUG-1: buffer underflow)
@@ -753,6 +850,23 @@ def mutate_for_input_mismatch(ops: list[str], input_data: bytes) -> tuple[list[s
                 # Replace the argument with a keyword
                 mutated_ops[i] = random.choice(['THEN', 'OR', 'AND'])
                 break
+
+    elif mismatch_type == 6:
+        # Explicit backward regex search from EOF to BOF
+        patterns = ['\\d+', '[A-Z]+', 'ab*', 'foo|bar', 'a.*?b']
+        mutated_ops = ['skip', 'to', 'EOF', 'find:re', 'to', 'BOF', random.choice(patterns), 'take', 'to', 'match-end']
+        mutated_input = random.choice([
+            b'abc123def456',
+            b'foo xx bar yy foo',
+            b'xa12byaZZZb',
+            b'xxabbbxxabx',
+            b'abcABCdefXYZ',
+        ])
+
+    elif mismatch_type == 7:
+        # Large cursor-injection prints stress arena sizing and staging
+        mutated_ops = ['skip', 'to', 'EOF', 'THEN', 'print', 'Cursor=' + ('\\c ' * random.randint(18, 40))]
+        mutated_input = random.choice([b'x', b'abcdefghij', b'Header\nbody\n'])
 
     return mutated_ops, mutated_input
 

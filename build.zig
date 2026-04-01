@@ -123,6 +123,33 @@ pub fn build(b: *std.Build) !void {
     }
     wrapper_step.dependOn(&wrapper_cmd.step);
 
+    const api_runner_step = b.step("api-runner", "Build API contract runner");
+    const api_runner_cmd = b.addSystemCommand(&.{
+        "zig",
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-I",
+        "src",
+        "tools/fiskta_api_contract_runner.c",
+        "-o",
+        "zig-out/bin/fiskta_api_contract_runner",
+    });
+    api_runner_cmd.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    addLibrarySources(api_runner_cmd);
+    api_runner_cmd.addArg(b.fmt("-DFISKTA_VERSION=\"{s}\"", .{version}));
+    api_runner_cmd.addArgs(&.{ "-target", host_triple });
+    api_runner_cmd.addArg(b.fmt("-DFISKTA_ABI_MAJOR={d}", .{version_parts.major}));
+    api_runner_cmd.addArg(b.fmt("-DFISKTA_ABI_MINOR={d}", .{version_parts.minor}));
+    api_runner_cmd.addArg("-DFISKTA_BUILD");
+    if (optimize == .Debug) {
+        api_runner_cmd.addArgs(&.{ "-g", "-O0", "-DDEBUG" });
+    } else {
+        api_runner_cmd.addArg("-O3");
+    }
+    api_runner_step.dependOn(&api_runner_cmd.step);
+
     const run_cmd = b.addSystemCommand(&.{"zig-out/bin/fiskta"});
     if (b.args) |args| {
         run_cmd.addArgs(args);
@@ -146,6 +173,29 @@ pub fn build(b: *std.Build) !void {
     fuzz_cmd.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
     fuzz_cmd.step.dependOn(asan_step);
     fuzz_step.dependOn(&fuzz_cmd.step);
+
+    const fuzz_semantics_step = b.step("fuzz-semantics", "Run semantic differential/oracle fuzzer");
+    const fuzz_semantics_cmd = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "python3 tools/fuzz_semantics.py --fiskta-path zig-out/bin/fiskta --wrapper-path zig-out/bin/fiskta_library_wrapper --cases 1000",
+    });
+    fuzz_semantics_cmd.setCwd(b.path("."));
+    fuzz_semantics_cmd.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    fuzz_semantics_cmd.step.dependOn(host_step);
+    fuzz_semantics_cmd.step.dependOn(wrapper_step);
+    fuzz_semantics_step.dependOn(&fuzz_semantics_cmd.step);
+
+    const fuzz_api_step = b.step("fuzz-api", "Run API contract fuzzer");
+    const fuzz_api_cmd = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "python3 tools/fuzz_api_contract.py --runner-path zig-out/bin/fiskta_api_contract_runner --cases 1000",
+    });
+    fuzz_api_cmd.setCwd(b.path("."));
+    fuzz_api_cmd.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    fuzz_api_cmd.step.dependOn(api_runner_step);
+    fuzz_api_step.dependOn(&fuzz_api_cmd.step);
 
     const test_lib_step = b.step("test-lib", "Run test suite through library wrapper");
     const test_lib_cmd = b.addSystemCommand(&.{ "sh", "-c", "python3 tools/test.py --exe zig-out/bin/fiskta_library_wrapper | grep -v '\\[PASS\\]'" });

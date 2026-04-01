@@ -4,6 +4,10 @@
 # Targets:
 #   make              Build optimized binary
 #   make debug        Build debug binary (-O0 -g)
+#   make wrapper      Build library wrapper binary
+#   make api-runner   Build API contract runner
+#   make fuzz-semantics Run semantic differential/oracle fuzzer
+#   make fuzz-api     Run API contract fuzzer
 #   make release      Build stripped binary + static library + headers in dist/
 #   make test         Run test suite
 #   make fuzz         Run fuzzer (100 cases)
@@ -46,7 +50,7 @@ else
     LIB_SHARED  := libfiskta.so
 endif
 
-.PHONY: all debug release test fuzz clean
+.PHONY: all debug wrapper api-runner release test fuzz fuzz-semantics fuzz-api clean
 
 all: fiskta
 
@@ -55,6 +59,16 @@ fiskta: $(SRCS_CLI)
 
 debug: CFLAGS_OPT := $(CFLAGS_DEBUG)
 debug: fiskta
+
+wrapper: fiskta_library_wrapper
+
+fiskta_library_wrapper: tools/fiskta_library_wrapper.c $(SRCS_LIB)
+	$(CC) $(CFLAGS_OPT) -Isrc $^ -o $@
+
+api-runner: fiskta_api_contract_runner
+
+fiskta_api_contract_runner: tools/fiskta_api_contract_runner.c $(SRCS_LIB)
+	$(CC) $(CFLAGS_OPT) -Isrc $^ -o $@
 
 # Release: stripped binary + static library + headers in dist/
 release: dist/bin/fiskta dist/lib/libfiskta.a dist/include/fiskta.h
@@ -92,6 +106,12 @@ test: fiskta
 fuzz: fiskta
 	python3 tools/fuzz.py --fiskta-path ./fiskta --cases 100
 
+fuzz-semantics: fiskta fiskta_library_wrapper
+	python3 tools/fuzz_semantics.py --fiskta-path ./fiskta --wrapper-path ./fiskta_library_wrapper --cases 100
+
+fuzz-api: fiskta_api_contract_runner
+	python3 tools/fuzz_api_contract.py --runner-path ./fiskta_api_contract_runner --cases 100
+
 clean:
-	rm -f fiskta $(OBJS_LIB)
+	rm -f fiskta fiskta_library_wrapper fiskta_api_contract_runner $(OBJS_LIB)
 	rm -rf dist/

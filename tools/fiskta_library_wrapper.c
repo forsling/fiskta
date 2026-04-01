@@ -432,7 +432,7 @@ int main(int argc, char** argv)
 
         for (int i = 0; i < token_count; i++) {
             tokens[i].bytes = argv[token_start_idx + i];
-            tokens[i].len = (i32)strlen(argv[token_start_idx + i]);
+            tokens[i].len = strlen(argv[token_start_idx + i]);
         }
     }
 
