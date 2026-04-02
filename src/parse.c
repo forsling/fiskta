@@ -487,6 +487,40 @@ static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* p
     return FISKTA_E_OK;
 }
 
+static enum FisktaErr preflight_validate_with_build(i32 token_count, const FisktaString* tokens,
+    const char* in_path, const ParsePlan* plan)
+{
+    size_t clause_cap = (plan && plan->clause_count > 0) ? (size_t)plan->clause_count : 1;
+    size_t op_cap = (plan && plan->total_ops > 0) ? (size_t)plan->total_ops : 1;
+    size_t str_cap = (plan && plan->needle_bytes > 0) ? plan->needle_bytes : 1;
+    size_t offset_cap = (plan && plan->sum_inline_lits > 0) ? (size_t)plan->sum_inline_lits : 0;
+    FisktaClause* clauses = calloc(clause_cap, sizeof(*clauses));
+    FisktaOp* ops = calloc(op_cap, sizeof(*ops));
+    char* str_pool = calloc(str_cap, sizeof(*str_pool));
+    i32* offset_pool = (offset_cap > 0) ? calloc(offset_cap, sizeof(*offset_pool)) : NULL;
+    FisktaProgram prg = { 0 };
+    const char* path_out = NULL;
+    enum FisktaErr err;
+
+    if (!clauses || !ops || !str_pool || (offset_cap > 0 && !offset_pool)) {
+        free(clauses);
+        free(ops);
+        free(str_pool);
+        free(offset_pool);
+        error_set(FISKTA_E_OOM, -1, "parse preflight validation allocation failed");
+        return FISKTA_E_OOM;
+    }
+
+    err = parse_build(token_count, tokens, in_path, &prg, &path_out,
+        clauses, ops, str_pool, str_cap, offset_pool);
+
+    free(clauses);
+    free(ops);
+    free(str_pool);
+    free(offset_pool);
+    return err;
+}
+
 enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, const char* in_path, ParsePlan* plan, const char** in_path_out)
 {
     memset(plan, 0, sizeof(*plan));
@@ -737,7 +771,7 @@ enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, cons
         }
     }
 
-    return FISKTA_E_OK;
+    return preflight_validate_with_build(token_count, tokens, in_path, plan);
 }
 
 // Check if regex pattern contains empty alternative in quantified group
