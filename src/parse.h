@@ -13,6 +13,9 @@ typedef struct ParsePlan {
     i32 re_ins_estimate;
     i32 re_classes_estimate;
     i32 re_ins_estimate_max;
+    i32 re_ins_actual;
+    i32 re_classes_actual;
+    size_t re_seen_bytes_max;
     i32 sum_inline_lits;
 } ParsePlan;
 

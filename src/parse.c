@@ -3,6 +3,7 @@
 #include "fileio.h"
 #include "fiskta.h"
 #include "fiskta_types.h"
+#include "regex_prog.h"
 #include "util.h"
 #include <ctype.h>
 #include <limits.h>
@@ -203,100 +204,6 @@ static bool has_empty_quantified_group(const char* pattern, size_t len);
 // Counters are allocated permanently (never released), so we count total usage
 // Counter-using quantifiers are: {n}, {n,}, {n,m} where n >= 2
 // Returns -1 on error, otherwise count
-static i32 count_counter_quantifiers_in_pattern(FisktaString pattern)
-{
-    i32 counter_count = 0;
-    bool in_escape = false;
-    bool in_charclass = false;
-
-    for (size_t i = 0; i < pattern.len; i++) {
-        char c = pattern.bytes[i];
-
-        if (in_escape) {
-            in_escape = false;
-            continue;
-        }
-
-        if (c == '\\') {
-            in_escape = true;
-            continue;
-        }
-
-        if (in_charclass) {
-            if (c == ']') {
-                in_charclass = false;
-            }
-            continue;
-        }
-
-        if (c == '[') {
-            in_charclass = true;
-            continue;
-        }
-
-        // Check for counter-using quantifiers: {n}, {n,}, {n,m}
-        // Skip {0} and {1} as they don't allocate counters
-        if (c == '{') {
-            size_t j = i + 1;
-            i32 min_val = 0;
-            i32 max_val = 0;
-            bool has_min = false;
-            bool has_max = false;
-
-            // Parse minimum value
-            while (j < pattern.len && pattern.bytes[j] >= '0' && pattern.bytes[j] <= '9') {
-                if (min_val > (INT32_MAX - 9) / 10) {
-                    return -1;
-                }
-                min_val = min_val * 10 + (pattern.bytes[j] - '0');
-                has_min = true;
-                j++;
-            }
-
-            if (j < pattern.len && pattern.bytes[j] == ',') {
-                j++; // skip comma
-                // Parse maximum value if present
-                while (j < pattern.len && pattern.bytes[j] >= '0' && pattern.bytes[j] <= '9') {
-                    if (max_val > (INT32_MAX - 9) / 10) {
-                        return -1;
-                    }
-                    max_val = max_val * 10 + (pattern.bytes[j] - '0');
-                    has_max = true;
-                    j++;
-                }
-                if (!has_max) {
-                    max_val = -1; // unbounded
-                }
-            } else if (has_min) {
-                max_val = min_val; // exact count
-            }
-
-            // Skip to closing brace
-            while (j < pattern.len && pattern.bytes[j] != '}') {
-                j++;
-            }
-            if (j < pattern.len) {
-                j++; // skip '}'
-            }
-
-            // Only count if it will actually use a counter (not {0} or {1})
-            if (has_min && min_val > 1) {
-                counter_count++;
-            } else if (has_min && min_val == 0 && max_val > 1) {
-                // {0,m} where m > 1 uses counter
-                counter_count++;
-            } else if (has_min && min_val == 1 && (max_val > 1 || max_val == -1)) {
-                // {1,m} where m > 1 or {1,} uses counter
-                counter_count++;
-            }
-
-            i = j - 1; // -1 because loop will increment
-        }
-    }
-
-    return counter_count;
-}
-
 // Estimate instruction count for regex pattern
 //
 // Purpose: Conservative capacity planning for instruction + thread arenas.
@@ -480,6 +387,106 @@ static bool is_detached_offset_token(FisktaString tok)
     return first == '+' || first == '-' || isdigit((unsigned char)first);
 }
 
+static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* plan, i32 err_pos)
+{
+    enum FisktaErr err;
+    i32 est;
+    size_t cls_cap = 0;
+    size_t str_cap = 0;
+    ReInst* ins = NULL;
+    ReClass* cls = NULL;
+    char* str_buf = NULL;
+    FisktaReProg prog = { 0 };
+    FisktaString pattern = { 0 };
+    ReProgRequirements req;
+    int ins_used = 0;
+    int cls_used = 0;
+    size_t str_off = 0;
+
+    if (!plan) {
+        return FISKTA_E_PARSE;
+    }
+
+    err = check_pattern_len(pat_tok, err_pos);
+    if (err != FISKTA_E_OK) {
+        return err;
+    }
+
+    str_cap = calculate_escaped_string_length(pat_tok);
+    if (str_cap == 0) {
+        str_cap = 1;
+    }
+    est = estimate_regex_instructions(pat_tok);
+    if (est <= 0) {
+        error_set(FISKTA_E_OOM, err_pos, "regex instruction estimate overflow");
+        return FISKTA_E_OOM;
+    }
+
+    cls_cap = pat_tok.len > 0 ? pat_tok.len : 1;
+    str_buf = calloc(str_cap, sizeof(*str_buf));
+    ins = calloc((size_t)est, sizeof(*ins));
+    cls = calloc(cls_cap, sizeof(*cls));
+    if (!str_buf || !ins || !cls) {
+        free(str_buf);
+        free(ins);
+        free(cls);
+        error_set(FISKTA_E_OOM, err_pos, "regex preflight allocation failed");
+        return FISKTA_E_OOM;
+    }
+
+    err = FISKTA_E_OK;
+    pattern = parse_string_to_bytes(pat_tok, str_buf, &str_off, str_cap, &err, NULL, NULL);
+    if (err != FISKTA_E_OK) {
+        free(str_buf);
+        free(ins);
+        free(cls);
+        return err;
+    }
+
+    if (has_empty_quantified_group(pattern.bytes, pattern.len)) {
+        free(str_buf);
+        free(ins);
+        free(cls);
+        error_set(FISKTA_E_PARSE, err_pos, "regex pattern contains empty alternative in quantified group (e.g. '(|a)*')");
+        return FISKTA_E_PARSE;
+    }
+
+    err = re_compile_into(pattern, &prog, ins, est, &ins_used, cls, (int)cls_cap, &cls_used);
+    if (err != FISKTA_E_OK) {
+        free(str_buf);
+        free(ins);
+        free(cls);
+        return err;
+    }
+
+    regex_prog_requirements(&prog, &req);
+
+    if (plan->re_ins_actual > INT32_MAX - ins_used || plan->re_classes_actual > INT32_MAX - cls_used
+        || plan->re_ins_estimate > INT32_MAX - est) {
+        free(str_buf);
+        free(ins);
+        free(cls);
+        error_set(FISKTA_E_OOM, err_pos, "regex preflight totals overflow");
+        return FISKTA_E_OOM;
+    }
+
+    plan->sum_findr_ops++;
+    plan->re_ins_estimate += est;
+    plan->re_ins_actual += ins_used;
+    plan->re_classes_actual += cls_used;
+    if (est > plan->re_ins_estimate_max) {
+        plan->re_ins_estimate_max = est;
+    }
+    if (req.seen_bytes > plan->re_seen_bytes_max) {
+        plan->re_seen_bytes_max = req.seen_bytes;
+    }
+
+    free(str_buf);
+    free(ins);
+    free(cls);
+    return FISKTA_E_OK;
+}
+
 enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, const char* in_path, ParsePlan* plan, const char** in_path_out)
 {
     memset(plan, 0, sizeof(*plan));
@@ -528,71 +535,9 @@ enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, cons
                 }
                 if (idx < token_count) {
                     const FisktaString pat_tok = tokens[idx];
-                    const char* pat = pat_tok.bytes;
-
-                    plan->sum_findr_ops++;
-                    i32 est = estimate_regex_instructions(pat_tok);
-                    plan->re_ins_estimate += est;
-                    if (est > plan->re_ins_estimate_max) {
-                        plan->re_ins_estimate_max = est;
-                    }
-                    // Count character classes, accounting for group quantifiers
-                    // Group quantifiers like (...)+ duplicate the group content
-                    i32 base_classes = 0;
-                    i32 group_depth = 0;
-                    i32 group_start_classes[16] = { 0 }; // Track classes at each group level
-                    i32 max_depth = 0;
-
-                    for (size_t pi = 0; pi < pat_tok.len; ++pi) {
-                        char c = pat[pi];
-
-                        if (c == '\\' && pi + 1 < pat_tok.len) {
-                            char next = pat[pi + 1];
-                            if (string_char_in_set(next, "dDwWsS")) {
-                                base_classes++;
-                            }
-                            pi++; // Skip next char
-                            continue;
-                        }
-
-                        if (c == '(') {
-                            if (group_depth < 16) {
-                                group_start_classes[group_depth] = base_classes;
-                            }
-                            group_depth++;
-                            if (group_depth > max_depth)
-                                max_depth = group_depth;
-                        } else if (c == ')' && group_depth > 0) {
-                            group_depth--;
-                            // Check for quantifier after group
-                            if (pi + 1 < pat_tok.len) {
-                                char next = pat[pi + 1];
-                                if (next == '*' || next == '+' || next == '?') {
-                                    // +/* emit group content 2x (min copies + loop copy)
-                                    // ? emits 1x
-                                    i32 multiplier = (next == '?') ? 0 : 1;
-                                    if (group_depth < 16) {
-                                        i32 classes_in_group = base_classes - group_start_classes[group_depth];
-                                        base_classes += classes_in_group * multiplier;
-                                    }
-                                }
-                            }
-                        } else if (c == '[' && group_depth == 0) {
-                            // Only count '[' outside groups for base estimate
-                            base_classes++;
-                        } else if (c == '[') {
-                            base_classes++;
-                        }
-                    }
-
-                    plan->re_classes_estimate += base_classes;
-                    // Add safety margin for nested groups and alternations
-                    // Use generous multiplier for complex patterns
-                    if (max_depth > 0) {
-                        i32 margin = (base_classes * max_depth) > (max_depth * 8)
-                            ? (base_classes * max_depth)
-                            : (max_depth * 8);
-                        plan->re_classes_estimate += margin;
+                    enum FisktaErr err = preflight_measure_regex(pat_tok, plan, idx);
+                    if (err != FISKTA_E_OK) {
+                        return err;
                     }
                     plan->needle_count++;
                     size_t escaped_len = calculate_escaped_string_length(pat_tok);
@@ -654,74 +599,9 @@ enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, cons
                         idx++;
                         if (idx < token_count) {
                             const FisktaString pat_tok = tokens[idx];
-                            const char* pat = pat_tok.bytes;
-
-                            // Validate counter quantifier usage before compilation
-                            i32 counter_count = count_counter_quantifiers_in_pattern(pat_tok);
-                            if (counter_count < 0 || counter_count > MAX_RE_COUNTERS) {
-                                error_set(FISKTA_E_CAPACITY, idx,
-                                    "regex: too many quantified groups in pattern (found %d, max %d); reduce nesting or use simpler quantifiers",
-                                    counter_count, MAX_RE_COUNTERS);
-                                return FISKTA_E_CAPACITY;
-                            }
-
-                            plan->sum_findr_ops++;
-                            i32 est = estimate_regex_instructions(pat_tok);
-                            plan->re_ins_estimate += est;
-                            if (est > plan->re_ins_estimate_max) {
-                                plan->re_ins_estimate_max = est;
-                            }
-
-                            // Count character classes, accounting for group quantifiers
-                            // (Same logic as find:re)
-                            i32 base_classes = 0;
-                            i32 group_depth = 0;
-                            i32 group_start_classes[16] = { 0 };
-                            i32 max_depth = 0;
-
-                            for (size_t pi = 0; pi < pat_tok.len; ++pi) {
-                                char c = pat[pi];
-
-                                if (c == '\\' && pi + 1 < pat_tok.len) {
-                                    char next = pat[pi + 1];
-                                    if (string_char_in_set(next, "dDwWsS")) {
-                                        base_classes++;
-                                    }
-                                    pi++;
-                                    continue;
-                                }
-
-                                if (c == '(') {
-                                    if (group_depth < 16) {
-                                        group_start_classes[group_depth] = base_classes;
-                                    }
-                                    group_depth++;
-                                    if (group_depth > max_depth)
-                                        max_depth = group_depth;
-                                } else if (c == ')' && group_depth > 0) {
-                                    group_depth--;
-                                    if (pi + 1 < pat_tok.len) {
-                                        char next = pat[pi + 1];
-                                        if (next == '*' || next == '+' || next == '?') {
-                                            i32 multiplier = (next == '?') ? 0 : 1;
-                                            if (group_depth < 16) {
-                                                i32 classes_in_group = base_classes - group_start_classes[group_depth];
-                                                base_classes += classes_in_group * multiplier;
-                                            }
-                                        }
-                                    }
-                                } else if (c == '[') {
-                                    base_classes++;
-                                }
-                            }
-
-                            plan->re_classes_estimate += base_classes;
-                            // Add safety margin for nested groups and alternations
-                            if (max_depth > 0) {
-                                i32 margin = (base_classes * max_depth) > (max_depth * 8)
-                                    ? (base_classes * max_depth)
-                                    : (max_depth * 8);
-                                plan->re_classes_estimate += margin;
+                            enum FisktaErr err = preflight_measure_regex(pat_tok, plan, idx);
+                            if (err != FISKTA_E_OK) {
+                                return err;
                             }
 
                             plan->needle_count++;

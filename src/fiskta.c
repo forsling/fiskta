@@ -126,6 +126,85 @@ static int compute_thread_cap_from_budget(size_t total_budget, size_t max_seen_b
     return thread_cap;
 }
 
+typedef struct {
+    bool has_regex;
+    size_t search_buf_cap;
+    size_t ops_bytes;
+    size_t clauses_bytes;
+    size_t str_pool_bytes;
+    size_t offset_pool_bytes;
+    size_t re_prog_bytes;
+    size_t re_ins_bytes;
+    size_t re_cls_bytes;
+    size_t regex_seen_bytes_each;
+    int regex_thread_cap_alloc;
+    size_t regex_thread_bytes;
+    size_t ranges_bytes;
+    size_t labels_bytes;
+    size_t inline_bytes;
+} BuildLayout;
+
+static int align_or_fail(size_t x, size_t align, size_t* out);
+
+static enum FisktaErr compute_build_layout(const ParsePlan* plan, size_t regex_budget, BuildLayout* out)
+{
+    size_t raw_seen_bytes = 0;
+    size_t seen_total = 0;
+
+    if (!plan || !out) {
+        return FISKTA_E_PARSE;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    out->search_buf_cap = (FW_WIN > (BK_BLK + OVERLAP_MAX)) ? (size_t)FW_WIN : (size_t)(BK_BLK + OVERLAP_MAX);
+    out->ops_bytes = (size_t)plan->total_ops * sizeof(FisktaOp);
+    out->clauses_bytes = (size_t)plan->clause_count * sizeof(FisktaClause);
+    out->str_pool_bytes = plan->needle_bytes;
+    out->offset_pool_bytes = (plan->sum_inline_lits > 0) ? (size_t)plan->sum_inline_lits * sizeof(i32) : 0;
+    out->re_prog_bytes = (size_t)plan->sum_findr_ops * sizeof(FisktaReProg);
+    out->re_ins_bytes = (size_t)plan->re_ins_actual * sizeof(ReInst);
+    out->re_cls_bytes = (size_t)plan->re_classes_actual * sizeof(ReClass);
+    out->ranges_bytes = (plan->sum_take_ops > 0) ? (size_t)plan->sum_take_ops * sizeof(FisktaRange) : 0;
+    out->labels_bytes = (plan->sum_label_ops > 0) ? (size_t)plan->sum_label_ops * sizeof(LabelWrite) : 0;
+    out->inline_bytes = (plan->sum_inline_lits > 0) ? (size_t)plan->sum_inline_lits * FISKTA_MAX_INLINE_LIT : 0;
+    out->has_regex = plan->sum_findr_ops > 0;
+
+    if (!out->has_regex) {
+        return FISKTA_E_OK;
+    }
+
+    raw_seen_bytes = plan->re_seen_bytes_max;
+    if (raw_seen_bytes == 0) {
+        error_set(FISKTA_E_OOM, -1, "regex preflight produced zero seen-table estimate");
+        return FISKTA_E_OOM;
+    }
+    if (align_or_fail(raw_seen_bytes, alignof(u32), &out->regex_seen_bytes_each) != 0) {
+        return FISKTA_E_OOM;
+    }
+    if (add_overflow(out->regex_seen_bytes_each, out->regex_seen_bytes_each, &seen_total)) {
+        error_set(FISKTA_E_OOM, -1, "regex seen-table total overflow");
+        return FISKTA_E_OOM;
+    }
+
+    out->regex_thread_cap_alloc = compute_thread_cap_from_budget(regex_budget, out->regex_seen_bytes_each);
+    if (out->regex_thread_cap_alloc == 0) {
+        if (seen_total >= regex_budget) {
+            error_set(FISKTA_E_CAPACITY, -1,
+                "regex estimate requires %zu bytes for seen tables, exceeding budget of %zu bytes",
+                seen_total, regex_budget);
+        } else {
+            error_set(FISKTA_E_CAPACITY, -1,
+                "regex budget of %zu bytes leaves fewer than %d NFA threads",
+                regex_budget, MIN_THREAD_CAP);
+        }
+        return FISKTA_E_CAPACITY;
+    }
+
+    out->regex_thread_bytes = (size_t)out->regex_thread_cap_alloc * sizeof(ReThread);
+    return FISKTA_E_OK;
+}
+
 // Iteration result status
 typedef enum {
     ITER_OK,
@@ -605,94 +684,77 @@ FISKTA_API int fiskta_program_requirements(i32 token_count, const FisktaString* 
      * PHASE 2: COMPUTE SIZES                                *
      * Calculate total memory needed for all data structures *
      *********************************************************/
+    BuildLayout layout;
+    e = compute_build_layout(&plan, regex_budget, &layout);
+    if (e != FISKTA_E_OK) {
+        return err_to_exit_code(e);
+    }
 
-    // File I/O buffer
-    const size_t search_buf_cap = (FW_WIN > (BK_BLK + OVERLAP_MAX)) ? (size_t)FW_WIN : (size_t)(BK_BLK + OVERLAP_MAX);
-    out->search_buf_cap = search_buf_cap;
-
-    // FisktaProgram structure sizes
-    const size_t ops_bytes = (size_t)plan.total_ops * sizeof(FisktaOp);
-    const size_t clauses_bytes = (size_t)plan.clause_count * sizeof(FisktaClause);
-    const size_t str_pool_bytes = plan.needle_bytes;
-
-    // Regex compilation sizes
-    const size_t re_prog_bytes = (size_t)plan.sum_findr_ops * sizeof(FisktaReProg);
-    const size_t re_ins_bytes = (size_t)plan.re_ins_estimate * sizeof(ReInst);
-    const size_t re_cls_bytes = (size_t)plan.re_classes_estimate * sizeof(ReClass);
-
-    // Regex VM buffers: unified budget (actual split computed after compilation)
-    // Report worst-case allocations since we don't know actual pattern sizes yet.
-    // Actual thread_cap and seen_bytes will be derived in build_program().
-    out->regex_thread_cap_max = (size_t)(regex_budget / (RE_THREAD_BYTES * RE_LISTS));
-    // Worst case: half of budget for one seen table (×2 for curr+next = full budget)
-    out->regex_seen_bytes_max = regex_budget / 2;
-
-    // Staging buffers
-    size_t ranges_bytes = (plan.sum_take_ops > 0) ? (size_t)plan.sum_take_ops * sizeof(FisktaRange) : 0;
-    size_t labels_bytes = (plan.sum_label_ops > 0) ? (size_t)plan.sum_label_ops * sizeof(LabelWrite) : 0;
-    size_t inline_bytes = (plan.sum_inline_lits > 0) ? (size_t)plan.sum_inline_lits * FISKTA_MAX_INLINE_LIT : 0;
-    out->staging_bytes = ranges_bytes + labels_bytes + inline_bytes;
-
-    // Fill breakdown fields
-    out->ops_bytes = ops_bytes;
-    out->clauses_bytes = clauses_bytes;
-    out->regex_prog_bytes = re_prog_bytes;
-    out->regex_ins_bytes = re_ins_bytes;
-    out->regex_cls_bytes = re_cls_bytes;
-    out->str_pool_bytes = str_pool_bytes;
+    out->search_buf_cap = layout.search_buf_cap;
+    out->regex_thread_cap_max = (size_t)layout.regex_thread_cap_alloc;
+    out->regex_seen_bytes_max = layout.regex_seen_bytes_each;
+    out->staging_bytes = layout.ranges_bytes + layout.labels_bytes + layout.inline_bytes;
+    out->ops_bytes = layout.ops_bytes;
+    out->clauses_bytes = layout.clauses_bytes;
+    out->regex_prog_bytes = layout.re_prog_bytes;
+    out->regex_ins_bytes = layout.re_ins_bytes;
+    out->regex_cls_bytes = layout.re_cls_bytes;
+    out->str_pool_bytes = layout.str_pool_bytes;
 
     /****************************************************
      * PHASE 3: COMPUTE TOTAL ARENA SIZE WITH ALIGNMENT *
      ****************************************************/
     size_t search_buf_size = 0, clauses_size = 0, ops_size = 0, re_prog_size = 0, re_ins_size = 0, re_cls_size = 0, str_pool_size = 0;
-    if (align_or_fail(search_buf_cap, alignof(unsigned char), &search_buf_size) != 0
-        || align_or_fail(clauses_bytes, alignof(FisktaClause), &clauses_size) != 0
-        || align_or_fail(ops_bytes, alignof(FisktaOp), &ops_size) != 0
-        || align_or_fail(re_prog_bytes, alignof(FisktaReProg), &re_prog_size) != 0
-        || align_or_fail(re_ins_bytes, alignof(ReInst), &re_ins_size) != 0
-        || align_or_fail(re_cls_bytes, alignof(ReClass), &re_cls_size) != 0
-        || align_or_fail(str_pool_bytes, alignof(char), &str_pool_size) != 0) {
+    if (align_or_fail(layout.search_buf_cap, alignof(unsigned char), &search_buf_size) != 0
+        || align_or_fail(layout.clauses_bytes, alignof(FisktaClause), &clauses_size) != 0
+        || align_or_fail(layout.ops_bytes, alignof(FisktaOp), &ops_size) != 0
+        || align_or_fail(layout.re_prog_bytes, alignof(FisktaReProg), &re_prog_size) != 0
+        || align_or_fail(layout.re_ins_bytes, alignof(ReInst), &re_ins_size) != 0
+        || align_or_fail(layout.re_cls_bytes, alignof(ReClass), &re_cls_size) != 0
+        || align_or_fail(layout.str_pool_bytes, alignof(char), &str_pool_size) != 0) {
         return FISKTA_EXIT_RESOURCE;
     }
 
-    // Two thread buffers + two seen arrays (using fixed policy budgets)
-    const size_t re_threads_bytes = out->regex_thread_cap_max * sizeof(ReThread);
-    size_t re_seen_size;
-    if (add_overflow(out->regex_seen_bytes_max, out->regex_seen_bytes_max, &re_seen_size)) {
-        error_set(FISKTA_E_OOM, -1, "regex 'seen' size overflow");
-        return FISKTA_EXIT_RESOURCE;
-    }
-    size_t re_thrbufs_aligned = 0;
-    if (align_or_fail(re_threads_bytes, alignof(ReThread), &re_thrbufs_aligned) != 0) {
-        return FISKTA_EXIT_RESOURCE;
-    }
+    // Two thread buffers + two seen arrays
+    size_t re_seen_size = 0;
     size_t re_thrbufs_size = 0;
-    if (mul_overflow(re_thrbufs_aligned, 2, &re_thrbufs_size)) {
-        error_set(FISKTA_E_OOM, -1, "thread buffer size overflow");
-        return FISKTA_EXIT_RESOURCE;
+    if (layout.has_regex) {
+        size_t re_thrbufs_aligned = 0;
+        if (add_overflow(layout.regex_seen_bytes_each, layout.regex_seen_bytes_each, &re_seen_size)) {
+            error_set(FISKTA_E_OOM, -1, "regex 'seen' size overflow");
+            return FISKTA_EXIT_RESOURCE;
+        }
+        if (align_or_fail(layout.regex_thread_bytes, alignof(ReThread), &re_thrbufs_aligned) != 0) {
+            return FISKTA_EXIT_RESOURCE;
+        }
+        if (mul_overflow(re_thrbufs_aligned, 2, &re_thrbufs_size)) {
+            error_set(FISKTA_E_OOM, -1, "thread buffer size overflow");
+            return FISKTA_EXIT_RESOURCE;
+        }
     }
 
     // Staging buffers (already computed above, but need alignment)
-    size_t ranges_size = 0, labels_size = 0, inline_size = 0;
+    size_t ranges_size = 0, labels_size = 0, inline_size = 0, offset_pool_size = 0;
     if (plan.sum_take_ops > 0) {
-        if (align_or_fail(ranges_bytes, alignof(FisktaRange), &ranges_size) != 0) {
+        if (align_or_fail(layout.ranges_bytes, alignof(FisktaRange), &ranges_size) != 0) {
             return FISKTA_EXIT_RESOURCE;
         }
     }
     if (plan.sum_label_ops > 0) {
-        if (align_or_fail(labels_bytes, alignof(LabelWrite), &labels_size) != 0) {
+        if (align_or_fail(layout.labels_bytes, alignof(LabelWrite), &labels_size) != 0) {
             return FISKTA_EXIT_RESOURCE;
         }
     }
     if (plan.sum_inline_lits > 0) {
-        if (align_or_fail(inline_bytes, alignof(char), &inline_size) != 0) {
+        if (align_or_fail(layout.inline_bytes, alignof(char), &inline_size) != 0
+            || align_or_fail(layout.offset_pool_bytes, alignof(i32), &offset_pool_size) != 0) {
             return FISKTA_EXIT_RESOURCE;
         }
     }
 
     // Sum everything with overflow checking
     size_t total = search_buf_size;
-    if (add_overflow(total, clauses_size, &total) || add_overflow(total, ops_size, &total) || add_overflow(total, re_prog_size, &total) || add_overflow(total, re_ins_size, &total) || add_overflow(total, re_cls_size, &total) || add_overflow(total, str_pool_size, &total) || add_overflow(total, re_thrbufs_size, &total) || add_overflow(total, re_seen_size, &total) || add_overflow(total, ranges_size, &total) || add_overflow(total, labels_size, &total) || add_overflow(total, inline_size, &total) || add_overflow(total, 64, &total)) { // small cushion
+    if (add_overflow(total, clauses_size, &total) || add_overflow(total, ops_size, &total) || add_overflow(total, re_prog_size, &total) || add_overflow(total, re_ins_size, &total) || add_overflow(total, re_cls_size, &total) || add_overflow(total, str_pool_size, &total) || add_overflow(total, re_thrbufs_size, &total) || add_overflow(total, re_seen_size, &total) || add_overflow(total, offset_pool_size, &total) || add_overflow(total, ranges_size, &total) || add_overflow(total, labels_size, &total) || add_overflow(total, inline_size, &total) || add_overflow(total, 64, &total)) { // small cushion
         error_set(FISKTA_E_OOM, -1, "arena size overflow");
         return FISKTA_EXIT_RESOURCE;
     }
@@ -749,21 +811,11 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
     /************************************************************
      * PHASE 2: COMPUTE SIZES (TO VERIFY ARENA IS LARGE ENOUGH) *
      ************************************************************/
-    const size_t search_buf_cap = (FW_WIN > (BK_BLK + OVERLAP_MAX)) ? (size_t)FW_WIN : (size_t)(BK_BLK + OVERLAP_MAX);
-    const size_t ops_bytes = (size_t)plan.total_ops * sizeof(FisktaOp);
-    const size_t clauses_bytes = (size_t)plan.clause_count * sizeof(FisktaClause);
-    const size_t str_pool_bytes = plan.needle_bytes;
-    const size_t re_prog_bytes = (size_t)plan.sum_findr_ops * sizeof(FisktaReProg);
-    const size_t re_ins_bytes = (size_t)plan.re_ins_estimate * sizeof(ReInst);
-    const size_t re_cls_bytes = (size_t)plan.re_classes_estimate * sizeof(ReClass);
-
-    // Allocate conservatively for regex VM (actual usage computed after compilation)
-    // Worst case: entire budget goes to threads (if patterns are tiny)
-    const int re_threads_cap_alloc = (int)(regex_budget / (RE_THREAD_BYTES * RE_LISTS));
-    const size_t re_threads_bytes = (size_t)re_threads_cap_alloc * sizeof(ReThread);
-    // Worst case: entire budget goes to seen tables (if patterns are huge).
-    // Half budget per table (×2 for curr+next = full budget)
-    const size_t re_seen_bytes_each = regex_budget / 2;
+    BuildLayout layout;
+    e = compute_build_layout(&plan, regex_budget, &layout);
+    if (e != FISKTA_E_OK) {
+        return err_to_exit_code(e);
+    }
 
     /*******************************
      * PHASE 3: USE PROVIDED ARENA *
@@ -774,25 +826,35 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
     /*******************************************************
      * PHASE 4: CARVE ARENA SLICES (SAME AS BUILD_PROGRAM) *
      *******************************************************/
-    unsigned char* search_buf = arena_alloc(&arena, search_buf_cap, alignof(unsigned char));
-    FisktaClause* clauses_buf = arena_alloc(&arena, clauses_bytes, alignof(FisktaClause));
-    FisktaOp* ops_buf = arena_alloc(&arena, ops_bytes, alignof(FisktaOp));
-    ReThread* re_curr_thr = arena_alloc(&arena, re_threads_bytes, alignof(ReThread));
-    ReThread* re_next_thr = arena_alloc(&arena, re_threads_bytes, alignof(ReThread));
-    unsigned char* seen_curr = arena_alloc(&arena, re_seen_bytes_each, alignof(u32));
-    unsigned char* seen_next = arena_alloc(&arena, re_seen_bytes_each, alignof(u32));
-    FisktaReProg* re_progs = arena_alloc(&arena, re_prog_bytes, alignof(FisktaReProg));
-    ReInst* re_ins = arena_alloc(&arena, re_ins_bytes, alignof(ReInst));
-    ReClass* re_cls = arena_alloc(&arena, re_cls_bytes, alignof(ReClass));
-    char* str_pool = arena_alloc(&arena, str_pool_bytes, alignof(char));
+    unsigned char* search_buf = arena_alloc(&arena, layout.search_buf_cap, alignof(unsigned char));
+    FisktaClause* clauses_buf = arena_alloc(&arena, layout.clauses_bytes, alignof(FisktaClause));
+    FisktaOp* ops_buf = arena_alloc(&arena, layout.ops_bytes, alignof(FisktaOp));
+    ReThread* re_curr_thr = NULL;
+    ReThread* re_next_thr = NULL;
+    unsigned char* seen_curr = NULL;
+    unsigned char* seen_next = NULL;
+    FisktaReProg* re_progs = NULL;
+    ReInst* re_ins = NULL;
+    ReClass* re_cls = NULL;
+    char* str_pool = arena_alloc(&arena, layout.str_pool_bytes, alignof(char));
+    if (layout.has_regex) {
+        re_curr_thr = arena_alloc(&arena, layout.regex_thread_bytes, alignof(ReThread));
+        re_next_thr = arena_alloc(&arena, layout.regex_thread_bytes, alignof(ReThread));
+        seen_curr = arena_alloc(&arena, layout.regex_seen_bytes_each, alignof(u32));
+        seen_next = arena_alloc(&arena, layout.regex_seen_bytes_each, alignof(u32));
+        re_progs = arena_alloc(&arena, layout.re_prog_bytes, alignof(FisktaReProg));
+        re_ins = arena_alloc(&arena, layout.re_ins_bytes, alignof(ReInst));
+        re_cls = arena_alloc(&arena, layout.re_cls_bytes, alignof(ReClass));
+    }
     i32* offset_pool = (plan.sum_inline_lits > 0) ? arena_alloc(&arena, (size_t)plan.sum_inline_lits * sizeof(i32), alignof(i32)) : NULL;
     FisktaRange* clause_ranges = (plan.sum_take_ops > 0) ? arena_alloc(&arena, (size_t)plan.sum_take_ops * sizeof(FisktaRange), alignof(FisktaRange)) : NULL;
     LabelWrite* clause_labels = (plan.sum_label_ops > 0) ? arena_alloc(&arena, (size_t)plan.sum_label_ops * sizeof(LabelWrite), alignof(LabelWrite)) : NULL;
     char* clause_inline = (plan.sum_inline_lits > 0) ? arena_alloc(&arena, (size_t)plan.sum_inline_lits * FISKTA_MAX_INLINE_LIT, alignof(char)) : NULL;
 
     if (!search_buf || !clauses_buf || !ops_buf
-        || !re_curr_thr || !re_next_thr || !seen_curr || !seen_next
-        || !re_progs || !re_ins || !re_cls || !str_pool
+        || (layout.has_regex && (!re_curr_thr || !re_next_thr || !seen_curr || !seen_next
+               || !re_progs || !re_ins || !re_cls))
+        || !str_pool
         || (plan.sum_take_ops > 0 && !clause_ranges)
         || (plan.sum_label_ops > 0 && !clause_labels)
         || (plan.sum_inline_lits > 0 && !clause_inline)
@@ -805,7 +867,7 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
      * PHASE 5: BUILD PROGRAM (SAME AS BUILD_PROGRAM) *
      **************************************************/
     e = parse_build(token_count, tokens, NULL, prog_out, &path,
-        clauses_buf, ops_buf, str_pool, str_pool_bytes, offset_pool);
+        clauses_buf, ops_buf, str_pool, layout.str_pool_bytes, offset_pool);
     if (e != FISKTA_E_OK) {
         return err_to_exit_code(e);
     }
@@ -825,8 +887,8 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
             if (op->kind == FISKTA_OP_FIND_RE) {
                 FisktaReProg* prog = &re_progs[re_prog_idx++];
                 enum FisktaErr err = re_compile_into(op->u.find_re.pattern, prog,
-                    re_ins, (i32)(re_ins_bytes / sizeof(ReInst)), &re_ins_idx,
-                    re_cls, (i32)(re_cls_bytes / sizeof(ReClass)), &re_cls_idx);
+                    re_ins, (i32)(layout.re_ins_bytes / sizeof(ReInst)), &re_ins_idx,
+                    re_cls, (i32)(layout.re_cls_bytes / sizeof(ReClass)), &re_cls_idx);
                 if (err != FISKTA_E_OK) {
                     return err_to_exit_code(err);
                 }
@@ -834,8 +896,8 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
             } else if (op->kind == FISKTA_OP_TAKE_UNTIL_RE) {
                 FisktaReProg* prog = &re_progs[re_prog_idx++];
                 enum FisktaErr err = re_compile_into(op->u.take_until_re.pattern, prog,
-                    re_ins, (i32)(re_ins_bytes / sizeof(ReInst)), &re_ins_idx,
-                    re_cls, (i32)(re_cls_bytes / sizeof(ReClass)), &re_cls_idx);
+                    re_ins, (i32)(layout.re_ins_bytes / sizeof(ReInst)), &re_ins_idx,
+                    re_cls, (i32)(layout.re_cls_bytes / sizeof(ReClass)), &re_cls_idx);
                 if (err != FISKTA_E_OK) {
                     return err_to_exit_code(err);
                 }
@@ -854,22 +916,24 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
         }
     }
 
-    int actual_thread_cap = compute_thread_cap_from_budget(regex_budget, max_seen_bytes);
-    if (actual_thread_cap == 0) {
-        error_set(FISKTA_E_CAPACITY, -1,
-            "regex patterns require %zu bytes for seen tables, exceeding budget of %zu bytes",
-            max_seen_bytes * 2, regex_budget);
-        return FISKTA_EXIT_CAPACITY;
-    }
-
-    if (actual_thread_cap > re_threads_cap_alloc) {
-        actual_thread_cap = re_threads_cap_alloc;
+    int actual_thread_cap = 0;
+    if (re_prog_idx > 0) {
+        actual_thread_cap = compute_thread_cap_from_budget(regex_budget, max_seen_bytes);
+        if (actual_thread_cap == 0) {
+            error_set(FISKTA_E_CAPACITY, -1,
+                "regex patterns require %zu bytes for seen tables, exceeding budget of %zu bytes",
+                max_seen_bytes * 2, regex_budget);
+            return FISKTA_EXIT_CAPACITY;
+        }
+        if (actual_thread_cap > layout.regex_thread_cap_alloc) {
+            actual_thread_cap = layout.regex_thread_cap_alloc;
+        }
     }
     const size_t actual_seen_bytes = max_seen_bytes;
 
     // Fill FisktaRuntimeBuffers with buffers from PROVIDED arena
     buffers_out->search_buf = search_buf;
-    buffers_out->search_buf_cap = search_buf_cap;
+    buffers_out->search_buf_cap = layout.search_buf_cap;
     buffers_out->re_curr = re_curr_thr;
     buffers_out->re_next = re_next_thr;
     buffers_out->re_thread_cap = actual_thread_cap;

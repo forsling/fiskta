@@ -3414,12 +3414,12 @@ def tests():
         # 20 × \c in a single print — should succeed, not exit 11 (RESOURCE)
         dict(id="bug-arena-cursor-001-many-cursor-subs",
              tokens=["print", r"\c" * 20], input_file="-", stdin=b"x",
-             expect=dict(exit=0)),
+             expect=dict(stdout="0" * 20, exit=0)),
 
         # Same but with surrounding text to exercise the inline literal path fully
         dict(id="bug-arena-cursor-002-cursor-with-text",
              tokens=["skip","3b","print", "pos=" + r"\c " * 20], input_file="overlap.txt",
-             expect=dict(exit=0)),
+             expect=dict(stdout="pos=" + "3 " * 20, exit=0)),
 
     ]
 
