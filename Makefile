@@ -51,7 +51,7 @@ else
     LIB_SHARED  := libfiskta.so
 endif
 
-.PHONY: all debug wrapper api-runner release test test-location fuzz fuzz-semantics fuzz-api clean
+.PHONY: all debug wrapper api-runner release test test-location test-regex-vm fuzz fuzz-semantics fuzz-api clean
 
 all: fiskta
 
@@ -104,8 +104,12 @@ dist/bin dist/lib dist/include:
 test_location: tools/test_location.c $(SRCS_LIB)
 	$(CC) $(CFLAGS_OPT) -Isrc $^ -o $@
 
-test: fiskta test_location
+test_regex_vm: tools/test_regex_vm.c $(SRCS_LIB)
+	$(CC) $(CFLAGS_OPT) -Isrc $^ -o $@
+
+test: fiskta test_location test_regex_vm
 	./test_location | grep -v '\[PASS\]'
+	./test_regex_vm | grep -v '\[PASS\]'
 	python3 tools/test.py --exe ./fiskta | grep -v '\[PASS\]'
 
 fuzz: fiskta
@@ -118,5 +122,5 @@ fuzz-api: fiskta_api_contract_runner
 	python3 tools/fuzz_api_contract.py --runner-path ./fiskta_api_contract_runner --cases 100
 
 clean:
-	rm -f fiskta fiskta_library_wrapper fiskta_api_contract_runner test_location $(OBJS_LIB)
+	rm -f fiskta fiskta_library_wrapper fiskta_api_contract_runner test_location test_regex_vm $(OBJS_LIB)
 	rm -rf dist/

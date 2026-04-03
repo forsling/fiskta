@@ -159,7 +159,7 @@ Group related tasks under `###` subheadings for readability.
   state, `io_set_regex_scratch()` is gone, and regex search uses explicit
   regex-owned scratch while preserving current behavior.
 
-- [ ] Add focused regex VM tests using explicit scratch and in-memory input
+- [x] Add focused regex VM tests using explicit scratch and in-memory input
   Context: once regex scratch ownership is explicit, the regex VM should be
   exercised more directly instead of only through engine/CLI flows. The goal is
   targeted coverage for forward/backward matching, priority behavior, anchors,
