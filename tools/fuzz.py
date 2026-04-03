@@ -30,6 +30,9 @@ TARGETED_MISMATCH_PCT = 0.20      # 20% targeted mismatches (remaining)
 # Strategy: input generation
 CORPUS_MUTATION_PCT = 0.80        # 80% corpus mutations when corpus enabled
 
+DEFAULT_TIMEOUT_MS = 1500
+DEFAULT_TIMEOUT_MS_ASAN = 3000
+
 # ========= Types =========
 
 @dataclass
@@ -162,8 +165,10 @@ Examples:
                         help="Pure random generation only")
     parser.add_argument("--corpus-dir", type=Path, default=corpus_default,
                         help=f"Corpus directory (default: {corpus_default}/)")
-    parser.add_argument("--timeout-ms", type=int, default=1500, metavar="N",
-                        help="Per-case timeout in milliseconds (default: 1500)")
+    parser.add_argument("--timeout-ms", type=int, default=None, metavar="N",
+                        help=("Per-case timeout in milliseconds "
+                              f"(default: {DEFAULT_TIMEOUT_MS} release, "
+                              f"{DEFAULT_TIMEOUT_MS_ASAN} ASAN)"))
     parser.add_argument("--seed", type=int, default=int(time.time()),
                         help="RNG seed (default: current time)")
     parser.add_argument("--workers", type=int, default=default_workers, metavar="N",
@@ -189,6 +194,9 @@ Examples:
     if args.quick:
         args.cases = 10000
         args.workers = 2
+
+    if args.timeout_ms is None:
+        args.timeout_ms = DEFAULT_TIMEOUT_MS_ASAN if is_asan else DEFAULT_TIMEOUT_MS
 
     # Determine run directory
     if hasattr(args, 'run_dir_override') and args.run_dir_override:
@@ -1217,6 +1225,7 @@ def run_fuzzer(cfg: Config):
     print(f"fiskta fuzzer [{'ASAN' if cfg.is_asan else 'release'} | "
           f"seed={cfg.seed} | minimize={'on' if cfg.minimize else 'off'}]")
     print(f"Binary: {cfg.fiskta_path}")
+    print(f"Timeout: {cfg.timeout_ms} ms")
 
     if cfg.cases:
         print(f"Mode: {cfg.cases} cases ({cfg.workers} workers)")
