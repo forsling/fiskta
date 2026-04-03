@@ -1,15 +1,9 @@
 #pragma once
 #include "fiskta_types.h"
+#include "location.h"
 
 typedef struct File File;
 typedef struct RegexScratch RegexScratch;
-
-// Clamping policy for location resolution
-typedef enum {
-    CLAMP_NONE,
-    CLAMP_FILE,
-    CLAMP_VIEW
-} ClampPolicy;
 
 // Label write staging
 typedef struct LabelWrite {

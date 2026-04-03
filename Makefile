@@ -23,7 +23,8 @@ VERSION  := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev
 VERSION  := $(patsubst v%,%,$(VERSION))
 
 SRCS_LIB := src/parse.c src/fiskta.c src/engine.c src/fileio.c \
-             src/search_literal.c src/regex_vm.c src/regex_prog.c src/util.c
+             src/search_literal.c src/regex_vm.c src/regex_prog.c src/util.c \
+             src/location.c
 SRCS_CLI := src/main.c $(SRCS_LIB)
 OBJS_LIB := $(SRCS_LIB:.c=.o)
 HEADERS  := src/fiskta.h src/fiskta_types.h

@@ -5,6 +5,7 @@ const lib_sources = [_][]const u8{
     "src/fiskta.c",
     "src/engine.c",
     "src/fileio.c",
+    "src/location.c",
     "src/search_literal.c",
     "src/regex_vm.c",
     "src/regex_prog.c",
