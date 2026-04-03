@@ -3460,7 +3460,7 @@ def main():
     ap.add_argument("--show-stderr", action="store_true", help="Show stderr output for all tests")
     args = ap.parse_args()
 
-    exe = Path(args.exe)
+    exe = Path(args.exe).resolve()
     if not args.no_fixtures:
         make_fixtures()
 
