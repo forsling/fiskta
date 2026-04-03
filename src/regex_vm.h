@@ -20,10 +20,37 @@
 #include "fiskta_types.h"
 #include "regex_prog.h"
 
+// Regex VM thread state
+//
+// Fields:
+//   pc: program counter (instruction index)
+//   start: match start offset
+//   counters[]: bounded quantifier state (e.g., {n,m} on groups)
+//   priority: bit-path encoding of SPLIT decisions (lower = higher priority)
+typedef struct ReThread {
+    int pc;
+    i64 start;
+    int counters[MAX_RE_COUNTERS];
+    u64 priority;
+} ReThread;
+
+// Preallocated scratch for regex VM execution.
+// Caller owns all pointed-to memory; lifetime must cover the search call.
+typedef struct RegexScratch {
+    ReThread* curr;
+    ReThread* next;
+    int cap; // capacity in ReThread entries for curr/next each
+    u64 work_budget; // max thread enqueues per search (prevents step-count explosion)
+    unsigned char* seen_curr;
+    unsigned char* seen_next;
+    size_t seen_bytes; // bytes available in seen_* (must be >= re->nins)
+} RegexScratch;
+
 // Regex search in file window [win_lo, win_hi)
 //
 // Parameters:
-//   io:      File handle with preallocated regex scratch (io->re.curr, io->re.next, io->re.seen_*)
+//   io:      File handle (byte-accessible range)
+//   scratch: Preallocated regex VM scratch (thread lists, seen tables)
 //   win_lo:  Start of search window (inclusive)
 //   win_hi:  End of search window (exclusive)
 //   re:      Compiled regex program (from regex_prog.h)
@@ -45,5 +72,6 @@
 //   - No heap allocation during search
 //   - File position unchanged on return
 //   - Thread/seen buffers must be sized per FisktaReProg requirements (see regex_prog.h)
-enum FisktaErr regex_search_window(File* io, i64 win_lo, i64 win_hi,
+enum FisktaErr regex_search_window(File* io, RegexScratch* scratch,
+    i64 win_lo, i64 win_hi,
     const FisktaReProg* re, enum Dir dir, i64* ms, i64* me);

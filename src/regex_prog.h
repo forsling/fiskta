@@ -50,6 +50,12 @@ typedef struct {
 //   - Seen table:     nins × RE_SEEN_SLOTS × sizeof(u32) bytes
 //                     Used for deduplicating (pc, counter_state) tuples.
 //
+// Maximum bounded-quantifier counters per thread.
+// Shared between the regex compiler (enforces limit) and the VM (thread state).
+#ifndef MAX_RE_COUNTERS
+#define MAX_RE_COUNTERS 16
+#endif
+
 //   - Counter array:  counter_count integers per thread (max MAX_RE_COUNTERS=16)
 //
 // Fields:

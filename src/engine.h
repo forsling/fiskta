@@ -2,6 +2,7 @@
 #include "fiskta_types.h"
 
 typedef struct File File;
+typedef struct RegexScratch RegexScratch;
 
 // Clamping policy for location resolution
 typedef enum {
@@ -34,7 +35,7 @@ void clause_caps(const FisktaClause* c, i32* out_ranges_cap, i32* out_labels_cap
 
 // Execute clause with staging (atomic commit/rollback)
 enum FisktaErr stage_clause(const FisktaClause* clause,
-    File* io, FisktaVM* vm,
+    File* io, RegexScratch* re_scratch, FisktaVM* vm,
     FisktaRange* ranges, i32 ranges_cap,
     LabelWrite* label_writes, i32 label_cap,
     char* inline_buf, i32 inline_cap,

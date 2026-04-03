@@ -9,6 +9,7 @@
 #include "fiskta_types.h"
 #include "parse.h"
 #include "regex_prog.h"
+#include "regex_vm.h"
 #include "util.h"
 #include <stdalign.h>
 #include <stdarg.h>
@@ -491,7 +492,8 @@ static void loop_commit(LoopState* state, i64 data_hi, IterResult result, bool i
 /*********************
  * PROGRAM ITERATION *
  *********************/
-static IterResult execute_program_iteration(const FisktaProgram* prg, File* io, FisktaVM* vm,
+static IterResult execute_program_iteration(const FisktaProgram* prg, File* io,
+    RegexScratch* re_scratch, FisktaVM* vm,
     FisktaRange* clause_ranges, LabelWrite* clause_labels,
     char* clause_inline, i32 inline_slots_total,
     i64 data_lo, i64 data_hi, const FisktaRuntimeConfig* cfg)
@@ -553,7 +555,7 @@ static IterResult execute_program_iteration(const FisktaProgram* prg, File* io, 
             inline_cursor += (size_t)ic * FISKTA_MAX_INLINE_LIT;
         }
 
-        enum FisktaErr e = stage_clause(&prg->clauses[ci], io, vm_exec,
+        enum FisktaErr e = stage_clause(&prg->clauses[ci], io, re_scratch, vm_exec,
             r_tmp, rc, lw_tmp, lc,
             inline_tmp, ic,
             &result);
@@ -961,8 +963,15 @@ static int run_loop(const FisktaProgram* prog, File* io,
     FisktaRuntimeBuffers* buffers,
     const FisktaRuntimeConfig* config)
 {
-    io_set_regex_scratch(io, buffers->re_curr, buffers->re_next, buffers->re_thread_cap,
-        buffers->regex_work_budget, buffers->seen_curr, buffers->seen_next, buffers->seen_bytes);
+    RegexScratch re_scratch = {
+        .curr = buffers->re_curr,
+        .next = buffers->re_next,
+        .cap = buffers->re_thread_cap,
+        .work_budget = buffers->regex_work_budget,
+        .seen_curr = buffers->seen_curr,
+        .seen_next = buffers->seen_next,
+        .seen_bytes = buffers->seen_bytes,
+    };
 
     LoopState loop_state;
     loop_init(&loop_state, config);
@@ -1002,7 +1011,8 @@ static int run_loop(const FisktaProgram* prog, File* io,
         }
 
         // Continue mode: pass saved FisktaVM to preserve cursor and labels
-        IterResult iteration = execute_program_iteration(prog, io, &loop_state.vm,
+        IterResult iteration = execute_program_iteration(prog, io, &re_scratch,
+            &loop_state.vm,
             buffers->clause_ranges, buffers->clause_labels,
             buffers->clause_inline, buffers->sum_inline_lits,
             lo, hi, config);

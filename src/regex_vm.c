@@ -325,7 +325,8 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
     }
 }
 
-static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, i64 anchor_lo, i64 win_hi,
+static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* scratch,
+    i64 search_lo, i64 anchor_lo, i64 win_hi,
     const FisktaReProg* re, u64* work_count, i64* ms, i64* me)
 {
     if (!re || re->nins <= 0) {
@@ -349,24 +350,24 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
     unsigned char tail2 = 0;
     int tails = 0;
 
-    // Use arena-backed scratch provided at startup
+    // Use caller-provided scratch
     const int nins = re->nins;
-    const int cap = io->re.cap;
-    if (cap <= 0 || !io->re.curr || !io->re.next || !io->re.seen_curr || !io->re.seen_next) {
+    const int cap = scratch->cap;
+    if (cap <= 0 || !scratch->curr || !scratch->next || !scratch->seen_curr || !scratch->seen_next) {
         return FISKTA_E_OOM;
     }
     const size_t need_seen = (size_t)nins * RE_SEEN_SLOTS * sizeof(u32);
-    if (need_seen > io->re.seen_bytes) {
+    if (need_seen > scratch->seen_bytes) {
         error_set(FISKTA_E_CAPACITY, -1,
             "regex: seen buffer too small (need %zu bytes, have %zu); increase re_ins_estimate",
-            need_seen, io->re.seen_bytes);
+            need_seen, scratch->seen_bytes);
         return FISKTA_E_CAPACITY; // Seen buffer not large enough for regex
     }
 
-    ReThread* curr_buf = io->re.curr;
-    ReThread* next_buf = io->re.next;
-    unsigned char* seen_curr = io->re.seen_curr;
-    unsigned char* seen_next = io->re.seen_next;
+    ReThread* curr_buf = scratch->curr;
+    ReThread* next_buf = scratch->next;
+    unsigned char* seen_curr = scratch->seen_curr;
+    unsigned char* seen_next = scratch->seen_next;
     ReList curr;
     ReList next;
     rlist_init(&curr, curr_buf, cap);
@@ -382,7 +383,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
 
     // Work budget: prevent step-count explosion from nested quantifiers.
     // The caller owns work_count so repeated backward-search restarts share one budget.
-    u64 work_budget = io->re.work_budget;
+    u64 work_budget = scratch->work_budget;
 
     i64 pos = search_lo;
     i64 block_lo = search_lo;
@@ -633,7 +634,8 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
     return FISKTA_E_NO_MATCH;
 }
 
-enum FisktaErr regex_search_window(File* io, i64 win_lo, i64 win_hi,
+enum FisktaErr regex_search_window(File* io, RegexScratch* scratch,
+    i64 win_lo, i64 win_hi,
     const FisktaReProg* re, enum Dir dir, i64* ms, i64* me)
 {
     u64 work_count = 0;
@@ -646,7 +648,7 @@ enum FisktaErr regex_search_window(File* io, i64 win_lo, i64 win_hi,
         for (;;) {
             i64 cand_ms = -1;
             i64 cand_me = -1;
-            enum FisktaErr err = regex_search_window_forward_from(io, scan_lo, win_lo, win_hi, re, &work_count, &cand_ms, &cand_me);
+            enum FisktaErr err = regex_search_window_forward_from(io, scratch, scan_lo, win_lo, win_hi, re, &work_count, &cand_ms, &cand_me);
             if (err == FISKTA_E_NO_MATCH) {
                 break;
             }
@@ -676,5 +678,5 @@ enum FisktaErr regex_search_window(File* io, i64 win_lo, i64 win_hi,
         return FISKTA_E_NO_MATCH;
     }
 
-    return regex_search_window_forward_from(io, win_lo, win_lo, win_hi, re, &work_count, ms, me);
+    return regex_search_window_forward_from(io, scratch, win_lo, win_lo, win_hi, re, &work_count, ms, me);
 }

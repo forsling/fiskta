@@ -86,7 +86,8 @@ void clause_caps(const FisktaClause* c, i32* out_ranges_cap, i32* out_labels_cap
     }
 }
 
-static enum FisktaErr execute_op(const FisktaOp* op, File* io, FisktaVM* vm,
+static enum FisktaErr execute_op(const FisktaOp* op, File* io, RegexScratch* re_scratch,
+    FisktaVM* vm,
     i64* c_cursor, FisktaMatch* c_last_match,
     FisktaRange** ranges, i32* range_count, const i32* range_cap,
     LabelWrite** label_writes, i32* label_count, const i32* label_cap,
@@ -325,6 +326,7 @@ static enum FisktaErr find_bytes_op(
 
 static enum FisktaErr find_regex_op(
     File* io,
+    RegexScratch* re_scratch,
     const FisktaOp* op,
     FisktaVM* vm,
     i64* c_cursor,
@@ -354,7 +356,7 @@ static enum FisktaErr find_regex_op(
 
     i64 ms;
     i64 me;
-    err = regex_search_window(io, win_lo, win_hi, op->u.find_re.prog, dir, &ms, &me);
+    err = regex_search_window(io, re_scratch, win_lo, win_hi, op->u.find_re.prog, dir, &ms, &me);
     if (err != FISKTA_E_OK) {
         return err;
     }
@@ -602,6 +604,7 @@ static enum FisktaErr take_to_op(
 
 static enum FisktaErr take_until_common(
     File* io,
+    RegexScratch* re_scratch,
     const FisktaOp* op,
     FisktaVM* vm,
     i64* c_cursor,
@@ -619,7 +622,7 @@ static enum FisktaErr take_until_common(
     i64 me;
     enum FisktaErr err;
     if (kind == FISKTA_OP_TAKE_UNTIL_RE) {
-        err = regex_search_window(io, view_clamp(c_view, io, *c_cursor), view_eof(c_view, io),
+        err = regex_search_window(io, re_scratch, view_clamp(c_view, io, *c_cursor), view_eof(c_view, io),
             op->u.take_until_re.prog, DIR_FWD, &ms, &me);
     } else if (kind == FISKTA_OP_TAKE_UNTIL_BIN) {
         err = literal_search_window(io, view_clamp(c_view, io, *c_cursor), view_eof(c_view, io),
@@ -681,6 +684,7 @@ static enum FisktaErr take_until_common(
 
 static enum FisktaErr take_until_op(
     File* io,
+    RegexScratch* re_scratch,
     const FisktaOp* op,
     FisktaVM* vm,
     i64* c_cursor,
@@ -692,12 +696,13 @@ static enum FisktaErr take_until_op(
     i32 label_count,
     const FisktaView* c_view)
 {
-    return take_until_common(io, op, vm, c_cursor, c_last_match,
+    return take_until_common(io, re_scratch, op, vm, c_cursor, c_last_match,
         ranges, range_count, range_cap, label_writes, label_count, c_view, FISKTA_OP_TAKE_UNTIL);
 }
 
 static enum FisktaErr take_until_re_op(
     File* io,
+    RegexScratch* re_scratch,
     const FisktaOp* op,
     FisktaVM* vm,
     i64* c_cursor,
@@ -709,12 +714,13 @@ static enum FisktaErr take_until_re_op(
     i32 label_count,
     const FisktaView* c_view)
 {
-    return take_until_common(io, op, vm, c_cursor, c_last_match,
+    return take_until_common(io, re_scratch, op, vm, c_cursor, c_last_match,
         ranges, range_count, range_cap, label_writes, label_count, c_view, FISKTA_OP_TAKE_UNTIL_RE);
 }
 
 static enum FisktaErr take_until_bin_op(
     File* io,
+    RegexScratch* re_scratch,
     const FisktaOp* op,
     FisktaVM* vm,
     i64* c_cursor,
@@ -726,12 +732,12 @@ static enum FisktaErr take_until_bin_op(
     i32 label_count,
     const FisktaView* c_view)
 {
-    return take_until_common(io, op, vm, c_cursor, c_last_match,
+    return take_until_common(io, re_scratch, op, vm, c_cursor, c_last_match,
         ranges, range_count, range_cap, label_writes, label_count, c_view, FISKTA_OP_TAKE_UNTIL_BIN);
 }
 
 enum FisktaErr stage_clause(const FisktaClause* clause,
-    File* io, FisktaVM* vm,
+    File* io, RegexScratch* re_scratch, FisktaVM* vm,
     FisktaRange* ranges, i32 ranges_cap,
     LabelWrite* label_writes, i32 label_cap,
     char* inline_buf, i32 inline_cap,
@@ -751,7 +757,7 @@ enum FisktaErr stage_clause(const FisktaClause* clause,
 
     enum FisktaErr err = FISKTA_E_OK;
     for (i32 i = 0; i < clause->op_count; i++) {
-        err = execute_op(&clause->ops[i], io, vm,
+        err = execute_op(&clause->ops[i], io, re_scratch, vm,
             &c_cursor, &c_last_match,
             &ranges, &range_count, &ranges_cap,
             &label_writes, &label_count, &label_cap,
@@ -774,7 +780,8 @@ enum FisktaErr stage_clause(const FisktaClause* clause,
     return err;
 }
 
-static enum FisktaErr execute_op(const FisktaOp* op, File* io, FisktaVM* vm,
+static enum FisktaErr execute_op(const FisktaOp* op, File* io, RegexScratch* re_scratch,
+    FisktaVM* vm,
     i64* c_cursor, FisktaMatch* c_last_match,
     FisktaRange** ranges, i32* range_count, const i32* range_cap,
     LabelWrite** label_writes, i32* label_count, const i32* label_cap,
@@ -785,7 +792,7 @@ static enum FisktaErr execute_op(const FisktaOp* op, File* io, FisktaVM* vm,
     case FISKTA_OP_FIND:
         return find_bytes_op(io, op, vm, c_cursor, c_last_match, *label_writes, *label_count, c_view);
     case FISKTA_OP_FIND_RE:
-        return find_regex_op(io, op, vm, c_cursor, c_last_match, *label_writes, *label_count, c_view);
+        return find_regex_op(io, re_scratch, op, vm, c_cursor, c_last_match, *label_writes, *label_count, c_view);
     case FISKTA_OP_FIND_BIN:
         return find_bytes_op(io, op, vm, c_cursor, c_last_match, *label_writes, *label_count, c_view);
     case FISKTA_OP_SKIP:
@@ -795,11 +802,11 @@ static enum FisktaErr execute_op(const FisktaOp* op, File* io, FisktaVM* vm,
     case FISKTA_OP_TAKE_TO:
         return take_to_op(io, op, vm, c_cursor, c_last_match, *ranges, range_count, *range_cap, *label_writes, *label_count, c_view);
     case FISKTA_OP_TAKE_UNTIL:
-        return take_until_op(io, op, vm, c_cursor, c_last_match, *ranges, range_count, *range_cap, *label_writes, *label_count, c_view);
+        return take_until_op(io, re_scratch, op, vm, c_cursor, c_last_match, *ranges, range_count, *range_cap, *label_writes, *label_count, c_view);
     case FISKTA_OP_TAKE_UNTIL_RE:
-        return take_until_re_op(io, op, vm, c_cursor, c_last_match, *ranges, range_count, *range_cap, *label_writes, *label_count, c_view);
+        return take_until_re_op(io, re_scratch, op, vm, c_cursor, c_last_match, *ranges, range_count, *range_cap, *label_writes, *label_count, c_view);
     case FISKTA_OP_TAKE_UNTIL_BIN:
-        return take_until_bin_op(io, op, vm, c_cursor, c_last_match, *ranges, range_count, *range_cap, *label_writes, *label_count, c_view);
+        return take_until_bin_op(io, re_scratch, op, vm, c_cursor, c_last_match, *ranges, range_count, *range_cap, *label_writes, *label_count, c_view);
     case FISKTA_OP_LABEL:
         return label_op(op, vm, c_cursor, *label_writes, label_count, *label_cap);
     case FISKTA_OP_LABEL_CLEAR:

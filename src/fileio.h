@@ -7,7 +7,7 @@
 // File ownership:
 //  - owns FILE* f
 //  - does NOT own search scratch; caller supplies buffer via io_open()
-//  - contains line index cache and regex scratch arenas (re.*)
+//  - contains line index cache
 //  - valid from io_open() to io_close(), not thread-safe
 
 #pragma once
@@ -19,24 +19,6 @@ enum Dir {
     DIR_FWD = +1,
     DIR_BWD = -1
 };
-
-// Regex VM thread state
-// NOTE: Defined here because File.re.* points at arrays of ReThread.
-// If we ever decouple regex scratch from File, this type should move
-// to regex_vm.h and File would only hold opaque void* scratch pointers.
-//
-// Fields:
-//   pc: program counter (instruction index)
-//   start: match start offset
-//   counters[]: bounded quantifier state (e.g., {n,m} on groups)
-//   priority: bit-path encoding of SPLIT decisions (lower = higher priority)
-#define MAX_RE_COUNTERS 16
-typedef struct ReThread {
-    int pc;
-    i64 start;
-    int counters[MAX_RE_COUNTERS];
-    u64 priority;
-} ReThread;
 
 // Search buffer size constants (needed for allocation sizing)
 //
@@ -121,17 +103,6 @@ typedef struct File {
 
     LineBlockIdx line_idx[IDX_MAX_BLOCKS];
     u64 line_idx_gen;
-
-    // Arena-backed regex scratch (set once at startup)
-    struct {
-        ReThread* curr;
-        ReThread* next;
-        int cap; // capacity in ReThread entries for curr/next each
-        u64 work_budget; // max thread enqueues per search (prevents step-count explosion)
-        unsigned char* seen_curr;
-        unsigned char* seen_next;
-        size_t seen_bytes; // bytes available in seen_* (must be >= re->nins)
-    } re;
 } File;
 
 // Open using caller-provided search buffer. No dynamic ownership here.
@@ -145,24 +116,6 @@ enum FisktaErr io_emit(File* io, i64 start, i64 end, FILE* out);
 
 // Helper to read from a specific offset (abstracts disk vs memory)
 enum FisktaErr io_read_at(File* io, i64 offset, unsigned char* dest, size_t requested, size_t* actual_out);
-
-// Provide preallocated regex scratch to File (no mallocs during search).
-//
-// Must be called before any regex_search_window() using this File.
-// The lifetime of these buffers must outlive 'io' or at least any
-// active regex_search_window() call on it.
-static inline void io_set_regex_scratch(File* io,
-    ReThread* curr, ReThread* next, int cap, u64 work_budget,
-    unsigned char* seen_curr, unsigned char* seen_next, size_t seen_bytes)
-{
-    io->re.curr = curr;
-    io->re.next = next;
-    io->re.cap = cap;
-    io->re.work_budget = work_budget;
-    io->re.seen_curr = seen_curr;
-    io->re.seen_next = seen_next;
-    io->re.seen_bytes = seen_bytes;
-}
 
 static inline i64 io_size(const File* io) { return io->size; }
 
