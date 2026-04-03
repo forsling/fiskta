@@ -3434,6 +3434,20 @@ def tests():
              tokens=["find:bin","to","EOF","88","THEN","take","1b"], input_file="overlap.txt",
              expect=dict(stdout="a", exit=0)),
 
+        # ---------- Bug: backward regex restarts bypassed work budget ----------
+        # Backward regex search is implemented by replaying forward searches. The work
+        # budget must be shared across the whole backward search, not reset per replay.
+
+        dict(id="bug-backward-regex-budget-001-lazy-dot",
+             tokens=["skip","to","EOF","find:re","to","BOF",".+?","take","to","match-end"],
+             input_file="-", stdin=b"X" * 20000,
+             expect=dict(exit=CAPACITY_EXIT, stderr_contains="work budget exceeded")),
+
+        dict(id="bug-backward-regex-budget-002-empty-alt",
+             tokens=["skip","to","EOF","find:re","to","BOF","(|b)","take","to","match-end"],
+             input_file="-", stdin=b"X" * 20000,
+             expect=dict(exit=CAPACITY_EXIT, stderr_contains="work budget exceeded")),
+
     ]
 
 def main():

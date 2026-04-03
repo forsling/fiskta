@@ -326,7 +326,7 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
 }
 
 static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, i64 anchor_lo, i64 win_hi,
-    const FisktaReProg* re, i64* ms, i64* me)
+    const FisktaReProg* re, u64* work_count, i64* ms, i64* me)
 {
     if (!re || re->nins <= 0) {
         return FISKTA_E_PARSE;
@@ -380,8 +380,8 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
     i64 min_start = 0;
     int have_min = 0;
 
-    // Work budget: prevent step-count explosion from nested quantifiers
-    u64 work_count = 0;
+    // Work budget: prevent step-count explosion from nested quantifiers.
+    // The caller owns work_count so repeated backward-search restarts share one budget.
     u64 work_budget = io->re.work_budget;
 
     i64 pos = search_lo;
@@ -478,7 +478,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
             int zero_counters[MAX_RE_COUNTERS] = { 0 };
             enum FisktaErr err = add_thread_ordered(re, &curr, 0, pos, pos, anchor_lo, win_hi, io->size,
                 seen_curr, &match_found, min_start, curr_c, prev_char, at_bol, at_eol, zero_counters, 0ULL, 0,
-                &work_count, work_budget);
+                work_count, work_budget);
             if (err != FISKTA_E_OK) {
                 return err;
             }
@@ -514,7 +514,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
                 // IMPORTANT: keep global min_start
                 enum FisktaErr err = add_thread_ordered(re, &curr, curr.v[k].pc, curr.v[k].start, pos, anchor_lo, win_hi, io->size,
                     seen_curr, &match_found, min_start, curr_char, prev_char, at_bol, at_eol, curr.v[k].counters, curr.v[k].priority, 0,
-                    &work_count, work_budget);
+                    work_count, work_budget);
                 if (err != FISKTA_E_OK) {
                     return err;
                 }
@@ -548,7 +548,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
             case RI_CHAR:
                 if (c == inst->ch) {
                     enum FisktaErr err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, anchor_lo, win_hi, io->size, seen_next, &(int) { 0 }, min_start, c, prev_char, at_bol, at_eol, curr.v[i].counters, curr.v[i].priority, 0,
-                        &work_count, work_budget);
+                        work_count, work_budget);
                     if (err != FISKTA_E_OK) {
                         return err;
                     }
@@ -557,7 +557,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
             case RI_ANY:
                 if (c != '\n') { // dot ≠ newline
                     enum FisktaErr err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, anchor_lo, win_hi, io->size, seen_next, &(int) { 0 }, min_start, c, prev_char, at_bol, at_eol, curr.v[i].counters, curr.v[i].priority, 0,
-                        &work_count, work_budget);
+                        work_count, work_budget);
                     if (err != FISKTA_E_OK) {
                         return err;
                     }
@@ -566,7 +566,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
             case RI_CLASS:
                 if (inst->cls_idx >= 0 && inst->cls_idx < re->nclasses && cls_has(&re->classes[inst->cls_idx], c)) {
                     enum FisktaErr err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, anchor_lo, win_hi, io->size, seen_next, &(int) { 0 }, min_start, c, prev_char, at_bol, at_eol, curr.v[i].counters, curr.v[i].priority, 0,
-                        &work_count, work_budget);
+                        work_count, work_budget);
                     if (err != FISKTA_E_OK) {
                         return err;
                     }
@@ -636,6 +636,8 @@ static enum FisktaErr regex_search_window_forward_from(File* io, i64 search_lo, 
 enum FisktaErr regex_search_window(File* io, i64 win_lo, i64 win_hi,
     const FisktaReProg* re, enum Dir dir, i64* ms, i64* me)
 {
+    u64 work_count = 0;
+
     if (dir == DIR_BWD) {
         i64 scan_lo = win_lo;
         i64 last_ms = -1;
@@ -644,7 +646,7 @@ enum FisktaErr regex_search_window(File* io, i64 win_lo, i64 win_hi,
         for (;;) {
             i64 cand_ms = -1;
             i64 cand_me = -1;
-            enum FisktaErr err = regex_search_window_forward_from(io, scan_lo, win_lo, win_hi, re, &cand_ms, &cand_me);
+            enum FisktaErr err = regex_search_window_forward_from(io, scan_lo, win_lo, win_hi, re, &work_count, &cand_ms, &cand_me);
             if (err == FISKTA_E_NO_MATCH) {
                 break;
             }
@@ -674,5 +676,5 @@ enum FisktaErr regex_search_window(File* io, i64 win_lo, i64 win_hi,
         return FISKTA_E_NO_MATCH;
     }
 
-    return regex_search_window_forward_from(io, win_lo, win_lo, win_hi, re, ms, me);
+    return regex_search_window_forward_from(io, win_lo, win_lo, win_hi, re, &work_count, ms, me);
 }
