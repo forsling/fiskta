@@ -131,7 +131,7 @@ Group related tasks under `###` subheadings for readability.
   Acceptance: `resolve_location()` no longer lives in `src/engine.c`; engine
   callers use the new module; existing test suite stays green.
 
-- [ ] Add direct tests for location resolution semantics
+- [x] Add direct tests for location resolution semantics
   Context: location behavior is currently covered mostly through end-to-end
   engine tests in `tools/test.py`, which makes location bugs show up indirectly.
   The extracted module should be tested directly against in-memory inputs for

@@ -159,7 +159,40 @@ pub fn build(b: *std.Build) !void {
     run_step.dependOn(host_step);
     run_step.dependOn(&run_cmd.step);
 
-    const test_step = b.step("test", "Run test suite (CLI)");
+    const test_loc_step = b.step("test-location", "Build location resolution test runner");
+    const test_loc_cmd = b.addSystemCommand(&.{
+        "zig",
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-I",
+        "src",
+        "tools/test_location.c",
+        "-o",
+        "zig-out/bin/test_location",
+    });
+    test_loc_cmd.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    addLibrarySources(test_loc_cmd);
+    test_loc_cmd.addArg(b.fmt("-DFISKTA_VERSION=\"{s}\"", .{version}));
+    test_loc_cmd.addArgs(&.{ "-target", host_triple });
+    test_loc_cmd.addArg(b.fmt("-DFISKTA_ABI_MAJOR={d}", .{version_parts.major}));
+    test_loc_cmd.addArg(b.fmt("-DFISKTA_ABI_MINOR={d}", .{version_parts.minor}));
+    test_loc_cmd.addArg("-DFISKTA_BUILD");
+    if (optimize == .Debug) {
+        test_loc_cmd.addArgs(&.{ "-g", "-O0", "-DDEBUG" });
+    } else {
+        test_loc_cmd.addArg("-O3");
+    }
+    test_loc_step.dependOn(&test_loc_cmd.step);
+
+    const test_step = b.step("test", "Run test suite (CLI + location)");
+
+    const test_loc_run = b.addSystemCommand(&.{ "sh", "-c", "zig-out/bin/test_location | grep -v '\\[PASS\\]'" });
+    test_loc_run.setCwd(b.path("."));
+    test_loc_run.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    test_loc_run.step.dependOn(test_loc_step);
+    test_step.dependOn(&test_loc_run.step);
 
     const test_cli_cmd = b.addSystemCommand(&.{ "sh", "-c", "python3 tools/test.py --exe zig-out/bin/fiskta | grep -v '\\[PASS\\]'" });
     test_cli_cmd.setCwd(b.path("."));
