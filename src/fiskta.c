@@ -939,13 +939,15 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
     // Fill FisktaRuntimeBuffers with buffers from PROVIDED arena
     buffers_out->search_buf = search_buf;
     buffers_out->search_buf_cap = layout.search_buf_cap;
-    buffers_out->re_curr = re_curr_thr;
-    buffers_out->re_next = re_next_thr;
-    buffers_out->re_thread_cap = actual_thread_cap;
-    buffers_out->regex_work_budget = work_budget;
-    buffers_out->seen_curr = seen_curr;
-    buffers_out->seen_next = seen_next;
-    buffers_out->seen_bytes = actual_seen_bytes;
+    buffers_out->regex = (RegexScratch){
+        .curr = re_curr_thr,
+        .next = re_next_thr,
+        .cap = actual_thread_cap,
+        .work_budget = work_budget,
+        .seen_curr = seen_curr,
+        .seen_next = seen_next,
+        .seen_bytes = actual_seen_bytes,
+    };
     buffers_out->clause_ranges = clause_ranges;
     buffers_out->clause_labels = clause_labels;
     buffers_out->clause_inline = clause_inline;
@@ -963,16 +965,6 @@ static int run_loop(const FisktaProgram* prog, File* io,
     FisktaRuntimeBuffers* buffers,
     const FisktaRuntimeConfig* config)
 {
-    RegexScratch re_scratch = {
-        .curr = buffers->re_curr,
-        .next = buffers->re_next,
-        .cap = buffers->re_thread_cap,
-        .work_budget = buffers->regex_work_budget,
-        .seen_curr = buffers->seen_curr,
-        .seen_next = buffers->seen_next,
-        .seen_bytes = buffers->seen_bytes,
-    };
-
     LoopState loop_state;
     loop_init(&loop_state, config);
 
@@ -1011,7 +1003,7 @@ static int run_loop(const FisktaProgram* prog, File* io,
         }
 
         // Continue mode: pass saved FisktaVM to preserve cursor and labels
-        IterResult iteration = execute_program_iteration(prog, io, &re_scratch,
+        IterResult iteration = execute_program_iteration(prog, io, &buffers->regex,
             &loop_state.vm,
             buffers->clause_ranges, buffers->clause_labels,
             buffers->clause_inline, buffers->sum_inline_lits,

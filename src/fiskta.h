@@ -51,6 +51,7 @@
 #endif // FISKTA_API
 
 #include "fiskta_types.h"
+#include "regex_vm.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -128,13 +129,7 @@ typedef struct {
     size_t search_buf_cap;
 
     // Regex VM scratch (mutated during pattern matching)
-    struct ReThread* re_curr;
-    struct ReThread* re_next;
-    int re_thread_cap;
-    u64 regex_work_budget; // Max thread enqueues per search (prevents step-count explosion)
-    unsigned char* seen_curr;
-    unsigned char* seen_next;
-    size_t seen_bytes;
+    RegexScratch regex;
 
     // Staging buffers for clause execution (mutated per clause)
     FisktaRange* clause_ranges;

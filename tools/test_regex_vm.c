@@ -11,8 +11,7 @@
 //   - Alternation
 //   - Bounded quantifiers {n,m}
 //
-// Build: cc -std=c11 -Isrc tools/test_regex_vm.c src/regex_vm.c src/regex_prog.c
-//        src/fileio.c src/location.c src/util.c -o test_regex_vm
+// Build: make test_regex_vm
 // Run:   ./test_regex_vm
 
 #include "fileio.h"
@@ -41,7 +40,7 @@ typedef struct {
 
 static ScratchMem g_smem;
 
-static RegexScratch make_scratch(u64 work_budget, int nins)
+static RegexScratch make_scratch(u64 work_budget, int nins, int cap)
 {
     size_t sb = (size_t)nins * RE_SEEN_SLOTS * sizeof(u32);
     if (sb > sizeof(g_smem.seen_a))
@@ -49,7 +48,7 @@ static RegexScratch make_scratch(u64 work_budget, int nins)
     return (RegexScratch){
         .curr = g_smem.threads_a,
         .next = g_smem.threads_b,
-        .cap = THREAD_CAP,
+        .cap = cap,
         .work_budget = work_budget,
         .seen_curr = g_smem.seen_a,
         .seen_next = g_smem.seen_b,
@@ -118,7 +117,36 @@ static void run_test(const char* name, File* io, const char* pattern,
         return;
     }
 
-    RegexScratch scratch = make_scratch(work_budget, prog.nins);
+    RegexScratch scratch = make_scratch(work_budget, prog.nins, THREAD_CAP);
+    i64 ms = -1, me = -1;
+    enum FisktaErr e = regex_search_window(io, &scratch,
+        win_lo, win_hi, &prog, dir, &ms, &me);
+
+    if (want_err != FISKTA_E_OK) {
+        check_err(name, e, want_err);
+    } else {
+        check_match(name, e, ms, me, want_ms, want_me);
+    }
+}
+
+static void run_test_with_cap(const char* name, File* io, const char* pattern,
+    enum Dir dir, i64 win_lo, i64 win_hi,
+    u64 work_budget, int thread_cap,
+    enum FisktaErr want_err, i64 want_ms, i64 want_me)
+{
+    ReInst ins_pool[MAX_INS];
+    ReClass cls_pool[MAX_CLS];
+    int ins_used = 0, cls_used = 0;
+    FisktaReProg prog;
+
+    if (compile_re(pattern, &prog, ins_pool, MAX_INS, &ins_used,
+            cls_pool, MAX_CLS, &cls_used) < 0) {
+        printf("[FAIL] %s — compile error\n", name);
+        g_fail++;
+        return;
+    }
+
+    RegexScratch scratch = make_scratch(work_budget, prog.nins, thread_cap);
     i64 ms = -1, me = -1;
     enum FisktaErr e = regex_search_window(io, &scratch,
         win_lo, win_hi, &prog, dir, &ms, &me);
@@ -280,11 +308,11 @@ static void test_work_budget(File* io_rep)
 
 static void test_thread_capacity(File* io)
 {
-    // Generate a pattern with many alternatives to exhaust thread capacity
-    // Data: "abcdefghij"
-    // Pattern with lots of splits; with THREAD_CAP=200 and enough nesting
-    // this should eventually hit capacity
-    // Use a pattern that creates many simultaneous threads
+    // Force a real thread-capacity failure with an artificially tiny cap.
+    run_test_with_cap("thread-cap-exceeded", io, "a|b|c|d|e", DIR_FWD, 0, 10,
+        1000000, 4, FISKTA_E_CAPACITY, 0, 0);
+
+    // Sanity-check that the same shape works under the normal harness cap.
     run_test("thread-cap-ok", io, "a|b|c|d|e|f|g|h|i|j", DIR_FWD, 0, 10,
         1000000, FISKTA_E_OK, 0, 1);
 }
