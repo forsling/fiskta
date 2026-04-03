@@ -1104,11 +1104,49 @@ def save_case(case_id: int, ops_tokens: list[str], input_data: bytes,
     run_dir.mkdir(parents=True, exist_ok=True)
 
     base = run_dir / f"case_{case_id}"
-    base.with_suffix('.ops.txt').write_text('\n'.join(ops_tokens))
+    base.with_suffix('.ops.txt').write_text(format_ops_file(ops_tokens))
     base.with_suffix('.input.bin').write_bytes(input_data)
 
     meta = f"exit={res.exit_code}\nsignal={res.signal_num}\ntimed_out={res.timed_out}\n"
     base.with_suffix('.meta.txt').write_text(meta)
+
+def quote_ops_token(token: str) -> str:
+    """Encode one token so fiskta --ops-file parses it back exactly."""
+    if token == "":
+        return "''"
+
+    if not any(ch in token for ch in " \t\n\r'\""):
+        return token
+
+    if "'" not in token:
+        return "'" + token + "'"
+
+    escaped = token.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + escaped + '"'
+
+def format_ops_file(ops_tokens: list[str]) -> str:
+    """Format tokens as a lossless --ops-file payload."""
+    return '\n'.join(quote_ops_token(tok) for tok in ops_tokens) + '\n'
+
+def run_fiskta_ops_file(ops_path: Path, input_path: Path, timeout_ms: int,
+                        fiskta_path: Path) -> TestResult:
+    """Execute fiskta using --ops-file for a saved/repro case."""
+    cmd = [str(fiskta_path), '--input', str(input_path), '--ops-file', str(ops_path)]
+
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout_ms / 1000.0,
+        )
+        exit_code = result.returncode
+        if exit_code < 0:
+            return TestResult(crashed=True, timed_out=False,
+                              exit_code=128 + abs(exit_code), signal_num=abs(exit_code))
+        return TestResult(crashed=False, timed_out=False, exit_code=exit_code)
+
+    except subprocess.TimeoutExpired:
+        return TestResult(crashed=False, timed_out=True, exit_code=-2)
 
 # ========= Worker function =========
 
@@ -1432,18 +1470,17 @@ def repro_case(cfg: Config, case_num: int):
         print(f"Error: Case {case_num} not found in any run directory", file=sys.stderr)
         sys.exit(1)
 
-    ops = case_path.with_suffix('.ops.txt').read_text().strip().split('\n')
+    ops_path = case_path.with_suffix('.ops.txt')
     input_path = case_path.with_suffix('.input.bin')
 
     print(f"Reproducing case {case_num} from {case_path.parent}")
-    res = run_fiskta(ops, input_path, cfg.timeout_ms, cfg.fiskta_path)
+    res = run_fiskta_ops_file(ops_path, input_path, cfg.timeout_ms, cfg.fiskta_path)
     print(f"exit={res.exit_code} signal={res.signal_num} timed_out={res.timed_out}")
 
 def repro_paths(cfg: Config, input_path: Path, ops_path: Path):
     """Reproduce with specific input and ops files"""
-    ops = ops_path.read_text().strip().split('\n')
     print(f"Reproducing with {input_path} and {ops_path}")
-    res = run_fiskta(ops, input_path, cfg.timeout_ms, cfg.fiskta_path)
+    res = run_fiskta_ops_file(ops_path, input_path, cfg.timeout_ms, cfg.fiskta_path)
     print(f"exit={res.exit_code} signal={res.signal_num} timed_out={res.timed_out}")
 
 # ========= Main entry point =========
