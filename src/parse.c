@@ -192,7 +192,7 @@ static inline bool is_keyword(FisktaString token, const FisktaString* kw)
 static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_count, FisktaOp* op, FisktaProgram* prg,
     LabelTable* labels,
     char* str_pool, size_t* str_pool_off, size_t str_pool_cap,
-    i32* offset_pool, i32* offset_pool_off);
+    i32* offset_pool, i32* offset_pool_off, size_t offset_pool_cap);
 static enum FisktaErr parse_loc_expr(const FisktaString* tokens, i32* idx, i32 token_count, FisktaLocExpr* loc, FisktaProgram* prg, LabelTable* labels);
 static enum FisktaErr parse_at_expr(const FisktaString* tokens, i32* idx, i32 token_count, FisktaLocExpr* at);
 static enum FisktaErr parse_offset(FisktaString token, i64* offset, FisktaUnit* unit);
@@ -383,8 +383,9 @@ static i32 estimate_regex_instructions(FisktaString pattern)
 
 static bool is_detached_offset_token(FisktaString tok)
 {
-    char first = string_first(tok);
-    return first == '+' || first == '-' || isdigit((unsigned char)first);
+    i64 offset;
+    FisktaUnit unit;
+    return parse_offset(tok, &offset, &unit) == FISKTA_E_OK;
 }
 
 static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* plan, i32 err_pos)
@@ -512,7 +513,10 @@ static enum FisktaErr preflight_validate_with_build(i32 token_count, const Fiskt
     }
 
     err = parse_build(token_count, tokens, in_path, &prg, &path_out,
-        clauses, ops, str_pool, str_cap, offset_pool);
+        clauses, clause_cap,
+        ops, op_cap,
+        str_pool, str_cap,
+        offset_pool, offset_cap);
 
     free(clauses);
     free(ops);
@@ -828,7 +832,10 @@ static bool has_empty_quantified_group(const char* pattern, size_t len)
 }
 
 enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const char* in_path, FisktaProgram* prg, const char** in_path_out,
-    FisktaClause* clauses_buf, FisktaOp* ops_buf, char* str_pool, size_t str_pool_cap, i32* offset_pool)
+    FisktaClause* clauses_buf, size_t clauses_cap,
+    FisktaOp* ops_buf, size_t ops_cap,
+    char* str_pool, size_t str_pool_cap,
+    i32* offset_pool, size_t offset_pool_cap)
 {
     memset(prg, 0, sizeof(*prg));
 
@@ -855,6 +862,10 @@ enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const ch
     i32 op_cursor = 0;
 
     while (idx < token_count) {
+        if ((size_t)prg->clause_count >= clauses_cap) {
+            error_set(FISKTA_E_CAPACITY, -1, "parser clause capacity mismatch");
+            return FISKTA_E_CAPACITY;
+        }
         FisktaClause* clause = &prg->clauses[prg->clause_count];
         clause->ops = ops_buf + op_cursor;
         clause->op_count = 0;
@@ -873,8 +884,14 @@ enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const ch
         // Real parse: materialize operations into IR
         idx = clause_start;
         while (idx < token_count && !is_keyword(tokens[idx], &kw_then) && !is_keyword(tokens[idx], &kw_or)) {
+            if ((size_t)(op_cursor + clause->op_count) >= ops_cap) {
+                error_set(FISKTA_E_CAPACITY, -1, "parser op capacity mismatch");
+                return FISKTA_E_CAPACITY;
+            }
             FisktaOp* op = &clause->ops[clause->op_count];
-            enum FisktaErr err = parse_op(tokens, &idx, token_count, op, prg, &labels, str_pool, &str_pool_off, str_pool_cap, offset_pool, &offset_pool_off);
+            enum FisktaErr err = parse_op(tokens, &idx, token_count, op, prg, &labels,
+                str_pool, &str_pool_off, str_pool_cap,
+                offset_pool, &offset_pool_off, offset_pool_cap);
             if (err != FISKTA_E_OK) {
                 return err;
             }
@@ -1357,7 +1374,7 @@ static enum FisktaErr parse_op_dry_run(const FisktaString* tokens, i32* idx, i32
 
 static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_count, FisktaOp* op, FisktaProgram* prg, LabelTable* labels,
     char* str_pool, size_t* str_pool_off, size_t str_pool_cap,
-    i32* offset_pool, i32* offset_pool_off)
+    i32* offset_pool, i32* offset_pool_off, size_t offset_pool_cap)
 {
     if (*idx >= token_count) {
         error_set(FISKTA_E_PARSE, token_count, "unexpected end of input while reading operation");
@@ -1688,9 +1705,20 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
 
         // Validate and materialize
         i32 segments = 0;
-        if (!compute_print_stats(args.str_tok, NULL, &segments, NULL)) {
+        i32 estimated_marks = 0;
+        if (!compute_print_stats(args.str_tok, NULL, &segments, &estimated_marks)) {
             error_set(FISKTA_E_PARSE, cmd_idx, "invalid escape in print literal");
             return FISKTA_E_PARSE;
+        }
+
+        if (estimated_marks > 0) {
+            size_t marks_needed;
+            if (!offset_pool || !offset_pool_off
+                || add_overflow((size_t)*offset_pool_off, (size_t)estimated_marks, &marks_needed)
+                || marks_needed > offset_pool_cap) {
+                error_set(FISKTA_E_CAPACITY, cmd_idx, "print cursor offset capacity exceeded");
+                return FISKTA_E_CAPACITY;
+            }
         }
 
         err = FISKTA_E_OK;

@@ -3421,6 +3421,19 @@ def tests():
              tokens=["skip","3b","print", "pos=" + r"\c " * 20], input_file="overlap.txt",
              expect=dict(stdout="pos=" + "3 " * 20, exit=0)),
 
+        # ---------- Bug: find:bin after `to <location>` miscounted clauses in preflight ----------
+        # Numeric hex patterns like "88" used to be mistaken for detached offsets during
+        # preflight sizing, which undercounted OR/THEN clauses and caused build-time memory
+        # corruption before execution started.
+
+        dict(id="bug-find-bin-preflight-001-or-after-to-location",
+             tokens=["find:bin","to","EOF","88","OR","take","1b"], input_file="overlap.txt",
+             expect=dict(stdout="a", exit=0)),
+
+        dict(id="bug-find-bin-preflight-002-then-after-to-location",
+             tokens=["find:bin","to","EOF","88","THEN","take","1b"], input_file="overlap.txt",
+             expect=dict(stdout="a", exit=0)),
+
     ]
 
 def main():

@@ -867,7 +867,10 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
      * PHASE 5: BUILD PROGRAM (SAME AS BUILD_PROGRAM) *
      **************************************************/
     e = parse_build(token_count, tokens, NULL, prog_out, &path,
-        clauses_buf, ops_buf, str_pool, layout.str_pool_bytes, offset_pool);
+        clauses_buf, (size_t)plan.clause_count,
+        ops_buf, (size_t)plan.total_ops,
+        str_pool, layout.str_pool_bytes,
+        offset_pool, (size_t)plan.sum_inline_lits);
     if (e != FISKTA_E_OK) {
         return err_to_exit_code(e);
     }
