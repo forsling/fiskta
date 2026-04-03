@@ -108,8 +108,13 @@ test_regex_vm: tools/test_regex_vm.c $(SRCS_LIB)
 	$(CC) $(CFLAGS_OPT) -Isrc $^ -o $@
 
 test: fiskta test_location test_regex_vm
+	@echo "== Location Tests =="
 	./test_location | grep -v '\[PASS\]'
+	@echo ""
+	@echo "== Regex VM Tests =="
 	./test_regex_vm | grep -v '\[PASS\]'
+	@echo ""
+	@echo "== CLI/Integration Tests =="
 	python3 tools/test.py --exe ./fiskta | grep -v '\[PASS\]'
 
 fuzz: fiskta

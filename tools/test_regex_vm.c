@@ -392,6 +392,6 @@ int main(void)
     io_close(&io_multi);
     free(sbuf);
 
-    printf("\nSummary: %d/%d passed, %d failed\n", g_pass, g_pass + g_fail, g_fail);
+    printf("\nRegex VM tests: %d/%d passed, %d failed\n", g_pass, g_pass + g_fail, g_fail);
     return g_fail ? 1 : 0;
 }

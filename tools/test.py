@@ -3520,7 +3520,7 @@ def main():
             failures += 1
 
     total = passed + failures
-    print(f"\nSummary: {passed}/{total} passed, {failures} failed")
+    print(f"\nCLI/integration tests: {passed}/{total} passed, {failures} failed")
     return 1 if failures else 0
 
 if __name__ == "__main__":
