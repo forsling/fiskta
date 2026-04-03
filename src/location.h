@@ -10,7 +10,19 @@
 #include "fileio.h"
 #include "util.h"
 
-typedef struct LabelWrite LabelWrite;
+typedef struct LabelWrite {
+    i64 pos;
+    i32 name_idx;
+} LabelWrite;
+
+typedef struct {
+    const FisktaVM* vm;
+    const FisktaMatch* staged_match;
+    i64 staged_cursor;
+    const LabelWrite* staged_labels;
+    i32 staged_label_count;
+    const FisktaView* view;
+} LocationContext;
 
 // Clamping policy for location resolution
 typedef enum {
@@ -46,7 +58,5 @@ static inline void apply_delta_with_clamp(i64* base, i64 delta, const FisktaView
 
 // Resolve a location expression to a byte offset.
 enum FisktaErr resolve_location(
-    const FisktaLocExpr* loc, File* io, const FisktaVM* vm,
-    const FisktaMatch* staged_match, i64 staged_cursor,
-    const LabelWrite* staged_labels, i32 staged_label_count,
-    const FisktaView* c_view, ClampPolicy clamp, i64* out);
+    const FisktaLocExpr* loc, File* io, const LocationContext* ctx,
+    ClampPolicy clamp, i64* out);

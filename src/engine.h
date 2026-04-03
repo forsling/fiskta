@@ -5,12 +5,6 @@
 typedef struct File File;
 typedef struct RegexScratch RegexScratch;
 
-// Label write staging
-typedef struct LabelWrite {
-    i64 pos;
-    i32 name_idx;
-} LabelWrite;
-
 // Staged execution result
 typedef struct {
     // staged_vm: FisktaVM state after clause execution

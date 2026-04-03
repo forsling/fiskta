@@ -63,6 +63,25 @@ void clause_caps(const FisktaClause* c, i32* out_ranges_cap, i32* out_labels_cap
     }
 }
 
+static inline LocationContext make_location_context(
+    const FisktaVM* vm,
+    const FisktaMatch* staged_match,
+    i64 staged_cursor,
+    const LabelWrite* staged_labels,
+    i32 staged_label_count,
+    const FisktaView* view)
+{
+    LocationContext ctx = {
+        .vm = vm,
+        .staged_match = staged_match,
+        .staged_cursor = staged_cursor,
+        .staged_labels = staged_labels,
+        .staged_label_count = staged_label_count,
+        .view = view,
+    };
+    return ctx;
+}
+
 static enum FisktaErr execute_op(const FisktaOp* op, File* io, RegexScratch* re_scratch,
     FisktaVM* vm,
     i64* c_cursor, FisktaMatch* c_last_match,
@@ -263,8 +282,9 @@ static enum FisktaErr find_bytes_op(
     // Handle both FISKTA_OP_FIND and FISKTA_OP_FIND_BIN (same structure, different union field names)
     const FisktaLocExpr* to_loc = (op->kind == FISKTA_OP_FIND_BIN) ? &op->u.find_bin.to : &op->u.find.to;
     const FisktaString* needle = (op->kind == FISKTA_OP_FIND_BIN) ? &op->u.find_bin.needle : &op->u.find.needle;
+    LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
 
-    enum FisktaErr err = resolve_location(to_loc, io, vm, c_last_match, *c_cursor, label_writes, label_count, c_view, CLAMP_VIEW, &win_hi);
+    enum FisktaErr err = resolve_location(to_loc, io, &loc_ctx, CLAMP_VIEW, &win_hi);
     if (err != FISKTA_E_OK) {
         return err;
     }
@@ -309,8 +329,9 @@ static enum FisktaErr find_regex_op(
 {
     i64 win_lo;
     i64 win_hi;
+    LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
 
-    enum FisktaErr err = resolve_location(&op->u.find_re.to, io, vm, c_last_match, *c_cursor, label_writes, label_count, c_view, CLAMP_VIEW, &win_hi);
+    enum FisktaErr err = resolve_location(&op->u.find_re.to, io, &loc_ctx, CLAMP_VIEW, &win_hi);
     if (err != FISKTA_E_OK) {
         return err;
     }
@@ -352,7 +373,8 @@ static enum FisktaErr skip_op(
 {
     if (op->u.skip.is_location) {
         // skip to <location>
-        enum FisktaErr err = resolve_location(&op->u.skip.to_location.to, io, vm, c_last_match, *c_cursor, label_writes, label_count, c_view, CLAMP_NONE, c_cursor);
+        LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
+        enum FisktaErr err = resolve_location(&op->u.skip.to_location.to, io, &loc_ctx, CLAMP_NONE, c_cursor);
         if (err != FISKTA_E_OK) {
             return err;
         }
@@ -419,11 +441,12 @@ static enum FisktaErr viewset_op(
 {
     i64 a;
     i64 b;
-    enum FisktaErr err = resolve_location(&op->u.view.a, io, vm, c_last_match, *c_cursor, label_writes, label_count, c_view, CLAMP_VIEW, &a);
+    LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
+    enum FisktaErr err = resolve_location(&op->u.view.a, io, &loc_ctx, CLAMP_VIEW, &a);
     if (err != FISKTA_E_OK) {
         return err;
     }
-    err = resolve_location(&op->u.view.b, io, vm, c_last_match, *c_cursor, label_writes, label_count, c_view, CLAMP_VIEW, &b);
+    err = resolve_location(&op->u.view.b, io, &loc_ctx, CLAMP_VIEW, &b);
     if (err != FISKTA_E_OK) {
         return err;
     }
@@ -547,7 +570,8 @@ static enum FisktaErr take_to_op(
     const FisktaView* c_view)
 {
     i64 target;
-    enum FisktaErr err = resolve_location(&op->u.take_to.to, io, vm, c_last_match, *c_cursor, label_writes, label_count, c_view, CLAMP_VIEW, &target);
+    LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
+    enum FisktaErr err = resolve_location(&op->u.take_to.to, io, &loc_ctx, CLAMP_VIEW, &target);
     if (err != FISKTA_E_OK) {
         return err;
     }
@@ -629,8 +653,8 @@ static enum FisktaErr take_until_common(
     }
 
     if (has_at) {
-        err = resolve_location(at, io, vm, c_last_match, ms,
-            label_writes, label_count, c_view, CLAMP_VIEW, &target);
+        LocationContext loc_ctx = make_location_context(vm, c_last_match, ms, label_writes, label_count, c_view);
+        err = resolve_location(at, io, &loc_ctx, CLAMP_VIEW, &target);
         if (err != FISKTA_E_OK) {
             return err;
         }

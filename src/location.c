@@ -1,16 +1,19 @@
 #include "location.h"
-#include "engine.h"
 #include "fileio.h"
 #include "fiskta_types.h"
 #include "util.h"
 #include <limits.h>
 
 enum FisktaErr resolve_location(
-    const FisktaLocExpr* loc, File* io, const FisktaVM* vm,
-    const FisktaMatch* staged_match, i64 staged_cursor,
-    const LabelWrite* staged_labels, i32 staged_label_count,
-    const FisktaView* c_view, ClampPolicy clamp, i64* out)
+    const FisktaLocExpr* loc, File* io, const LocationContext* ctx,
+    ClampPolicy clamp, i64* out)
 {
+    const FisktaVM* vm = ctx->vm;
+    const FisktaMatch* staged_match = ctx->staged_match;
+    const i64 staged_cursor = ctx->staged_cursor;
+    const LabelWrite* staged_labels = ctx->staged_labels;
+    const i32 staged_label_count = ctx->staged_label_count;
+    const FisktaView* c_view = ctx->view;
     i64 base = 0;
 
     /*************************
