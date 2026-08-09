@@ -43,7 +43,7 @@ typedef struct RegexScratch {
     u64 work_budget; // max thread enqueues per search (prevents step-count explosion)
     unsigned char* seen_curr;
     unsigned char* seen_next;
-    size_t seen_bytes; // bytes available in seen_* (must be >= re->nins)
+    size_t seen_bytes; // bytes available in seen_* (must be >= nins * RE_SEEN_SLOTS * sizeof(u32))
 } RegexScratch;
 
 // Regex search in file window [win_lo, win_hi)
@@ -60,7 +60,12 @@ typedef struct RegexScratch {
 // Returns:
 //   FISKTA_E_OK:        Match found, [ms, me) contains match position
 //   FISKTA_E_NO_MATCH:  No match in window
-//   FISKTA_E_CAPACITY:  Thread list capacity exceeded (pattern too complex)
+//   FISKTA_E_CAPACITY:  Capacity exceeded (thread list, seen buffer, work budget,
+//                       or epsilon recursion depth; pattern too complex or scratch
+//                       undersized for the compiled program)
+//   FISKTA_E_OOM:       Scratch not fully initialized (missing thread/seen buffers
+//                       or non-positive thread capacity)
+//   FISKTA_E_PARSE:     re is NULL or has no instructions
 //   FISKTA_E_IO:        File read error
 //
 // Match selection (when multiple matches exist):

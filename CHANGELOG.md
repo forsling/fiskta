@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Library API
+
+- `FisktaRuntimeBuffers` layout changed: the seven flat regex fields (thread
+  lists, seen tables, capacity, work budget) were consolidated into one
+  `RegexScratch regex` member. Consumers must rebuild against the new headers;
+  there is no ABI compatibility with the previous layout.
+- Shipped headers now include `regex_vm.h`, `regex_prog.h`, and `fileio.h` (in
+  addition to `fiskta.h` and `fiskta_types.h`) so that including `fiskta.h`
+  compiles against the installed `dist/include/`.
+
 ## 2.1 (2026-03-12)
 
 ### CLI
