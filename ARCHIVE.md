@@ -5,6 +5,7 @@ pointers only.
 
 ## Tests
 
+- REGEX-2: Add focused regex VM tests using explicit scratch and in-memory input — approved, commit 6dad1d0 (+4b6b965 scratch-unify follow-up)
 - LOC-2: Add direct tests for location resolution semantics — approved, commit 7a0af74
 
 ## Refactors

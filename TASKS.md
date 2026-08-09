@@ -147,18 +147,6 @@ Group related tasks under `###` subheadings for readability.
   one `RegexScratch regex`) needs an ABI version note, given `FISKTA_ABI_MAJOR/
   MINOR` are declared.
 
-- [x] Add focused regex VM tests using explicit scratch and in-memory input
-  Context: once regex scratch ownership is explicit, the regex VM should be
-  exercised more directly instead of only through engine/CLI flows. The goal is
-  targeted coverage for forward/backward matching, priority behavior, anchors,
-  and capacity failures over `io_open_buffer()` inputs.
-  Files: `src/regex_vm.c` and `src/regex_vm.h` (test coverage target),
-  `src/fileio.c` (in-memory reader path exercised), `tools/` test harness files
-  as needed for a focused regex VM test target
-  Acceptance: focused tests run regex search against memory-backed input with
-  explicit scratch and cover forward/backward search, lazy/greedy tie-breaking,
-  anchors, and work-budget or thread-capacity failures.
-
 ---
 
 ## Design
