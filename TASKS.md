@@ -115,38 +115,9 @@ Add features and architecture decisions that need discussion to [Design](#design
 
 Group related tasks under `###` subheadings for readability.
 
-### Engine Boundaries
-
-- [x] Extract location resolution into a dedicated module
-  Context: `resolve_location()` in `src/engine.c` is a dense correctness seam
-  shared by `find`, `skip`, `view`, `take to`, and `take until`. It mixes base
-  location lookup, staged-state precedence, line/char navigation, UTF-8
-  snapping, and final clamping. The goal is a real boundary, not a cosmetic
-  move.
-  Files: `src/engine.c` (remove engine-local location policy), `src/engine.h`
-  (stop exporting engine-only resolution details), `src/location.c`
-  (new implementation), `src/location.h` (small public boundary for engine),
-  `src/fileio.h` (reuse existing navigation primitives without changing their
-  behavior)
-  Acceptance: `resolve_location()` no longer lives in `src/engine.c`; engine
-  callers use the new module; existing test suite stays green.
-
-- [x] Add direct tests for location resolution semantics
-  Context: location behavior is currently covered mostly through end-to-end
-  engine tests in `tools/test.py`, which makes location bugs show up indirectly.
-  The extracted module should be tested directly against in-memory inputs for
-  staged labels, match-relative locations, view clamping, line stepping, and
-  UTF-8 char stepping.
-  Files: `tools/` test harness files as needed for a focused location test
-  target, `src/location.c` (test coverage target), `src/fileio.c`
-  (in-memory navigation exercised via `io_open_buffer()`)
-  Acceptance: focused tests exercise location resolution without running the
-  full CLI/engine pipeline, and they cover labels, match-start/end, line
-  start/end, view clamping, and UTF-8 char offsets.
-
 ### Regex Boundaries
 
-- [x] Move regex-owned scratch and thread types out of file I/O
+- [*] Move regex-owned scratch and thread types out of file I/O
   Context: `src/fileio.h` currently owns `ReThread`, stores regex scratch on
   `File`, and exposes `io_set_regex_scratch()`, even though those are regex VM
   concerns. The first cleanup step should fix ownership without forcing a broad
@@ -158,6 +129,23 @@ Group related tasks under `###` subheadings for readability.
   Acceptance: `src/fileio.h` no longer defines `ReThread` or regex scratch
   state, `io_set_regex_scratch()` is gone, and regex search uses explicit
   regex-owned scratch while preserving current behavior.
+  Review: Rejected at sign-off after a second-opinion review. The core
+  extraction is sound (ownership move complete, no lifetime defects, all tests
+  green), but two defects must be fixed in one rework round:
+  1. Release packaging broken: `src/fiskta.h:54` now `#include "regex_vm.h"`,
+     but the Makefile `HEADERS` list (line 30) only ships `fiskta.h` and
+     `fiskta_types.h` to `dist/include/`, so consumers compiling against the
+     packaged library fail with `fatal error: regex_vm.h: No such file or
+     directory`. Fix: add `regex_vm.h` to shipped headers (checking its own
+     includes), or move the public `RegexScratch`/`ReThread` types into an
+     already-public header.
+  2. Doc comment wrong: `src/regex_vm.h:46` says `seen_bytes must be >=
+     re->nins`, but `regex_vm.c:359` requires `nins * RE_SEEN_SLOTS *
+     sizeof(u32)`. Also the `regex_search_window()` doc omits the possible
+     `FISKTA_E_OOM`/`FISKTA_E_CAPACITY` returns.
+  Also weigh whether the `FisktaRuntimeBuffers` layout change (7 flat fields →
+  one `RegexScratch regex`) needs an ABI version note, given `FISKTA_ABI_MAJOR/
+  MINOR` are declared.
 
 - [x] Add focused regex VM tests using explicit scratch and in-memory input
   Context: once regex scratch ownership is explicit, the regex VM should be
