@@ -117,7 +117,7 @@ Group related tasks under `###` subheadings for readability.
 
 ### Regex Boundaries
 
-- [x] Move regex-owned scratch and thread types out of file I/O
+- [H] Move regex-owned scratch and thread types out of file I/O
   Context: `src/fileio.h` currently owns `ReThread`, stores regex scratch on
   `File`, and exposes `io_set_regex_scratch()`, even though those are regex VM
   concerns. The first cleanup step should fix ownership without forcing a broad
@@ -129,6 +129,16 @@ Group related tasks under `###` subheadings for readability.
   Acceptance: `src/fileio.h` no longer defines `ReThread` or regex scratch
   state, `io_set_regex_scratch()` is gone, and regex search uses explicit
   regex-owned scratch while preserving current behavior.
+  Evidence: ReThread/RegexScratch are regex-owned, File has no regex state or
+  setter, VM calls use explicit scratch; release packaging now ships the full
+  header closure (regex_vm.h, regex_prog.h, fileio.h added to dist/include and
+  the zig release packages), seen_bytes doc corrected to `nins * RE_SEEN_SLOTS *
+  sizeof(u32)`, regex_search_window() return values documented, and the
+  FisktaRuntimeBuffers ABI layout change is called out in CHANGELOG.md.
+  Verify: `make clean && make test` (38/38 location, 37/37 regex VM, 671/671
+  integration), then `make release` and compile/link/run a small consumer against
+  dist/include + dist/lib/libfiskta.a. Judge: packaged-consumer usability and
+  the ABI disclosure. Not verified: none within review scope.
 
 ---
 
