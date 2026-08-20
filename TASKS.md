@@ -117,7 +117,7 @@ Group related tasks under `###` subheadings for readability.
 
 ### Regex Boundaries
 
-- [H] Move regex-owned scratch and thread types out of file I/O
+- [*] Move regex-owned scratch and thread types out of file I/O
   Context: `src/fileio.h` currently owns `ReThread`, stores regex scratch on
   `File`, and exposes `io_set_regex_scratch()`, even though those are regex VM
   concerns. The first cleanup step should fix ownership without forcing a broad
@@ -129,16 +129,19 @@ Group related tasks under `###` subheadings for readability.
   Acceptance: `src/fileio.h` no longer defines `ReThread` or regex scratch
   state, `io_set_regex_scratch()` is gone, and regex search uses explicit
   regex-owned scratch while preserving current behavior.
-  Evidence: ReThread/RegexScratch are regex-owned, File has no regex state or
-  setter, VM calls use explicit scratch; release packaging now ships the full
-  header closure (regex_vm.h, regex_prog.h, fileio.h added to dist/include and
-  the zig release packages), seen_bytes doc corrected to `nins * RE_SEEN_SLOTS *
-  sizeof(u32)`, regex_search_window() return values documented, and the
-  FisktaRuntimeBuffers ABI layout change is called out in CHANGELOG.md.
-  Verify: `make clean && make test` (38/38 location, 37/37 regex VM, 671/671
-  integration), then `make release` and compile/link/run a small consumer against
-  dist/include + dist/lib/libfiskta.a. Judge: packaged-consumer usability and
-  the ABI disclosure. Not verified: none within review scope.
+  Review: Keep the ownership refactor—scratch belongs outside `File` and should
+  remain an explicit regex VM input—but do not expose internal subsystems through
+  the public header. `fiskta.h` currently includes `regex_vm.h`, which includes
+  `fileio.h`; this publishes `ReThread`, `File`/`LineBlockIdx`, `io_*`, and regex
+  program internals, contradicts `fiskta.h`'s own “internal organization” comment,
+  and reverses the v2.0 removal of the public `ReThread` typedef. Fix the boundary
+  before release: define the pointer-and-scalar `RegexScratch` carrier in
+  `fiskta_types.h` or a tiny public scratch header with opaque
+  `typedef struct ReThread ReThread;`, keep the `ReThread` layout and VM/file I/O
+  APIs internal, remove the transitive includes from `fiskta.h`, and return release
+  packaging to the intended public headers. Standalone regex VM users, if that API
+  is intentional, should include its header explicitly rather than receiving it
+  through `fiskta.h`.
 
 ---
 
