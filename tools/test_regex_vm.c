@@ -351,6 +351,72 @@ static void test_empty_patterns(File* io)
         1000000, FISKTA_E_OK, 0, 0);
 }
 
+static void check_compile_err(const char* name, const char* pattern, enum FisktaErr want)
+{
+    ReInst ins_pool[MAX_INS];
+    ReClass cls_pool[MAX_CLS];
+    int ins_used = 0, cls_used = 0;
+    FisktaReProg prog;
+    FisktaString pat = { .bytes = pattern, .len = strlen(pattern) };
+    enum FisktaErr e = re_compile_into(pat, &prog,
+        ins_pool, MAX_INS, &ins_used,
+        cls_pool, MAX_CLS, &cls_used);
+    check_err(name, e, want);
+}
+
+static void test_compiler_regressions(unsigned char* sbuf)
+{
+    File io_b, io_meta, io_bs;
+    if (io_open_buffer(&io_b, (const unsigned char*)"b", 1, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+    if (io_open_buffer(&io_meta, (const unsigned char*)"a|b(c)", 6, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+    if (io_open_buffer(&io_bs, (const unsigned char*)"x\\y\nz", 5, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+
+    // {0,m} must match 0 occurrences (both atom and group)
+    run_test("quant-0-to-3-zero-atom", &io_b, "a{0,3}b", DIR_FWD, 0, 1,
+        1000000, FISKTA_E_OK, 0, 1);
+    run_test("quant-0-to-3-zero-group", &io_b, "(aa){0,3}b", DIR_FWD, 0, 1,
+        1000000, FISKTA_E_OK, 0, 1);
+    run_test("quant-0-to-3-lazy-atom", &io_b, "a{0,3}?b", DIR_FWD, 0, 1,
+        1000000, FISKTA_E_OK, 0, 1);
+
+    // Inverted {n,0} must fail parse
+    check_compile_err("quant-inverted-zero-max", "a{2,0}", FISKTA_E_PARSE);
+    check_compile_err("charclass-unclosed-bare", "[", FISKTA_E_PARSE);
+    check_compile_err("charclass-unclosed-negated", "[^", FISKTA_E_PARSE);
+
+    // Character classes containing |, (, ) must not confuse alternation/group scanning
+    run_test("charclass-pipe", &io_meta, "[|]", DIR_FWD, 0, 6,
+        1000000, FISKTA_E_OK, 1, 2);
+    run_test("charclass-parens-in-group", &io_meta, "([(]c[)])", DIR_FWD, 0, 6,
+        1000000, FISKTA_E_OK, 3, 6);
+
+    // Escapes inside regex: literal backslash and \n inside [...]
+    run_test("escape-literal-backslash", &io_bs, "\\\\", DIR_FWD, 0, 5,
+        1000000, FISKTA_E_OK, 1, 2);
+    run_test("charclass-newline-escape", &io_bs, "[\\n]", DIR_FWD, 0, 5,
+        1000000, FISKTA_E_OK, 3, 4);
+
+    // Nested (...)+ should not blow up instruction count exponentially
+    {
+        ReInst ins_pool[MAX_INS];
+        ReClass cls_pool[MAX_CLS];
+        int ins_used = 0, cls_used = 0;
+        FisktaReProg prog;
+        FisktaString pat = { .bytes = "((((((((((a)+)+)+)+)+)+)+)+)+)+", .len = 31 };
+        enum FisktaErr e = re_compile_into(pat, &prog,
+            ins_pool, MAX_INS, &ins_used,
+            cls_pool, MAX_CLS, &cls_used);
+        check_err("nested-plus-no-blowup", e, FISKTA_E_OK);
+    }
+
+    io_close(&io_b);
+    io_close(&io_meta);
+    io_close(&io_bs);
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -395,6 +461,7 @@ int main(int argc, char** argv)
     test_thread_capacity(&io_basic);
     test_backward_multiple(&io_multi);
     test_empty_patterns(&io_basic);
+    test_compiler_regressions(sbuf);
 
     io_close(&io_basic);
     io_close(&io_rep);

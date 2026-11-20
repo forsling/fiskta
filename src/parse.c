@@ -388,21 +388,40 @@ static bool is_detached_offset_token(FisktaString tok)
     return parse_offset(tok, &offset, &unit) == FISKTA_E_OK;
 }
 
+static FisktaString copy_raw_to_pool(FisktaString src, char* str_pool, size_t* str_pool_off, size_t str_pool_cap, enum FisktaErr* err_out)
+{
+    FisktaString out = { 0 };
+    if (err_out) {
+        *err_out = FISKTA_E_OK;
+    }
+    size_t new_off;
+    if (add_overflow(*str_pool_off, src.len, &new_off) || new_off > str_pool_cap) {
+        if (err_out) {
+            *err_out = FISKTA_E_CAPACITY;
+        }
+        return out;
+    }
+    char* dst = str_pool + *str_pool_off;
+    if (src.len > 0) {
+        memcpy(dst, src.bytes, src.len);
+    }
+    *str_pool_off = new_off;
+    out.bytes = dst;
+    out.len = src.len;
+    return out;
+}
+
 static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* plan, i32 err_pos)
 {
     enum FisktaErr err;
     i32 est;
     size_t cls_cap = 0;
-    size_t str_cap = 0;
     ReInst* ins = NULL;
     ReClass* cls = NULL;
-    char* str_buf = NULL;
     FisktaReProg prog = { 0 };
-    FisktaString pattern = { 0 };
     ReProgRequirements req;
     int ins_used = 0;
     int cls_used = 0;
-    size_t str_off = 0;
 
     if (!plan) {
         return FISKTA_E_PARSE;
@@ -413,10 +432,11 @@ static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* p
         return err;
     }
 
-    str_cap = calculate_escaped_string_length(pat_tok);
-    if (str_cap == 0) {
-        str_cap = 1;
+    if (has_empty_quantified_group(pat_tok.bytes, pat_tok.len)) {
+        error_set(FISKTA_E_PARSE, err_pos, "regex pattern contains empty alternative in quantified group (e.g. '(|a)*')");
+        return FISKTA_E_PARSE;
     }
+
     est = estimate_regex_instructions(pat_tok);
     if (est <= 0) {
         error_set(FISKTA_E_OOM, err_pos, "regex instruction estimate overflow");
@@ -424,37 +444,17 @@ static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* p
     }
 
     cls_cap = pat_tok.len > 0 ? pat_tok.len : 1;
-    str_buf = calloc(str_cap, sizeof(*str_buf));
     ins = calloc((size_t)est, sizeof(*ins));
     cls = calloc(cls_cap, sizeof(*cls));
-    if (!str_buf || !ins || !cls) {
-        free(str_buf);
+    if (!ins || !cls) {
         free(ins);
         free(cls);
         error_set(FISKTA_E_OOM, err_pos, "regex preflight allocation failed");
         return FISKTA_E_OOM;
     }
 
-    err = FISKTA_E_OK;
-    pattern = parse_string_to_bytes(pat_tok, str_buf, &str_off, str_cap, &err, NULL, NULL);
+    err = re_compile_into(pat_tok, &prog, ins, est, &ins_used, cls, (int)cls_cap, &cls_used);
     if (err != FISKTA_E_OK) {
-        free(str_buf);
-        free(ins);
-        free(cls);
-        return err;
-    }
-
-    if (has_empty_quantified_group(pattern.bytes, pattern.len)) {
-        free(str_buf);
-        free(ins);
-        free(cls);
-        error_set(FISKTA_E_PARSE, err_pos, "regex pattern contains empty alternative in quantified group (e.g. '(|a)*')");
-        return FISKTA_E_PARSE;
-    }
-
-    err = re_compile_into(pattern, &prog, ins, est, &ins_used, cls, (int)cls_cap, &cls_used);
-    if (err != FISKTA_E_OK) {
-        free(str_buf);
         free(ins);
         free(cls);
         return err;
@@ -464,7 +464,6 @@ static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* p
 
     if (plan->re_ins_actual > INT32_MAX - ins_used || plan->re_classes_actual > INT32_MAX - cls_used
         || plan->re_ins_estimate > INT32_MAX - est) {
-        free(str_buf);
         free(ins);
         free(cls);
         error_set(FISKTA_E_OOM, err_pos, "regex preflight totals overflow");
@@ -482,7 +481,6 @@ static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* p
         plan->re_seen_bytes_max = req.seen_bytes;
     }
 
-    free(str_buf);
     free(ins);
     free(cls);
     return FISKTA_E_OK;
@@ -578,8 +576,7 @@ enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, cons
                         return err;
                     }
                     plan->needle_count++;
-                    size_t escaped_len = calculate_escaped_string_length(pat_tok);
-                    plan->needle_bytes += escaped_len;
+                    plan->needle_bytes += pat_tok.len;
                     idx++;
                 }
             } else if (is_keyword(cmd_tok, &kw_find_bin)) {
@@ -643,7 +640,7 @@ enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, cons
                             }
 
                             plan->needle_count++;
-                            plan->needle_bytes += calculate_escaped_string_length(pat_tok);
+                            plan->needle_bytes += pat_tok.len;
                             idx++;
                         }
                         if (idx < token_count && is_keyword(tokens[idx], &kw_at_keyword)) {
@@ -786,11 +783,23 @@ static bool has_empty_quantified_group(const char* pattern, size_t len)
     bool in_group = false;
     bool group_has_empty_alt = false;
 
+    bool in_charclass = false;
     for (size_t i = 0; i < len; i++) {
         char c = pattern[i];
 
         if (c == '\\' && i + 1 < len) {
             i++; // Skip escaped character
+            continue;
+        }
+
+        if (in_charclass) {
+            if (c == ']') {
+                in_charclass = false;
+            }
+            continue;
+        }
+        if (c == '[') {
+            in_charclass = true;
             continue;
         }
 
@@ -1452,7 +1461,7 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
         }
 
         err = FISKTA_E_OK;
-        op->u.find_re.pattern = parse_string_to_bytes(args.pattern_tok, str_pool, str_pool_off, str_pool_cap, &err, NULL, NULL);
+        op->u.find_re.pattern = copy_raw_to_pool(args.pattern_tok, str_pool, str_pool_off, str_pool_cap, &err);
         if (err != FISKTA_E_OK) {
             return err;
         }
@@ -1551,7 +1560,7 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
             }
 
             err = FISKTA_E_OK;
-            op->u.take_until_re.pattern = parse_string_to_bytes(args.u.until.pattern_tok, str_pool, str_pool_off, str_pool_cap, &err, NULL, NULL);
+            op->u.take_until_re.pattern = copy_raw_to_pool(args.u.until.pattern_tok, str_pool, str_pool_off, str_pool_cap, &err);
             if (err != FISKTA_E_OK) {
                 return err;
             }

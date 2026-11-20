@@ -97,6 +97,95 @@ static enum FisktaErr emit_class(ReB* b, const ReClass* src, int* idx_out)
  * CHARACTER CLASS PARSER *
  **************************/
 
+#define MAX_RE_COMPILE_DEPTH 100
+
+static int re_hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+// Decode a single-byte escape sequence where *i_inout points to the char after '\'.
+// Advances *i_inout past the escape sequence.
+static enum FisktaErr parse_re_escape_byte(FisktaString pat, size_t* i_inout, unsigned char* out_ch)
+{
+    size_t i = *i_inout;
+    if (i >= pat.len) {
+        return FISKTA_E_PARSE;
+    }
+    switch (pat.bytes[i]) {
+    case 'n':
+        *out_ch = '\n';
+        *i_inout = i + 1;
+        return FISKTA_E_OK;
+    case 't':
+        *out_ch = '\t';
+        *i_inout = i + 1;
+        return FISKTA_E_OK;
+    case 'r':
+        *out_ch = '\r';
+        *i_inout = i + 1;
+        return FISKTA_E_OK;
+    case 'f':
+        *out_ch = '\f';
+        *i_inout = i + 1;
+        return FISKTA_E_OK;
+    case 'v':
+        *out_ch = '\v';
+        *i_inout = i + 1;
+        return FISKTA_E_OK;
+    case '0':
+        *out_ch = '\0';
+        *i_inout = i + 1;
+        return FISKTA_E_OK;
+    case 'x': {
+        if (i + 2 >= pat.len) {
+            error_set(FISKTA_E_PARSE, -1, "regex: incomplete \\xHH escape");
+            return FISKTA_E_PARSE;
+        }
+        int hi = re_hex_digit(pat.bytes[i + 1]);
+        int lo = re_hex_digit(pat.bytes[i + 2]);
+        if (hi < 0 || lo < 0) {
+            error_set(FISKTA_E_PARSE, -1, "regex: invalid \\xHH escape");
+            return FISKTA_E_PARSE;
+        }
+        *out_ch = (unsigned char)((hi << 4) | lo);
+        *i_inout = i + 3;
+        return FISKTA_E_OK;
+    }
+    default:
+        *out_ch = (unsigned char)pat.bytes[i];
+        *i_inout = i + 1;
+        return FISKTA_E_OK;
+    }
+}
+
+// Advance past a [...] character class starting at open_bracket.
+// Returns index of the closing ']', or len if unclosed.
+static size_t skip_char_class(const char* bytes, size_t len, size_t open_bracket)
+{
+    size_t j = open_bracket + 1;
+    if (j < len && bytes[j] == '^') {
+        j++;
+    }
+    while (j < len && bytes[j] != ']') {
+        if (bytes[j] == '\\' && j + 1 < len) {
+            j += 2;
+            continue;
+        }
+        j++;
+    }
+    return j;
+}
+
 // Parse a character class: pattern points at first char AFTER '['; returns index AFTER ']'
 static enum FisktaErr parse_char_class(ReB* b, FisktaString pat, size_t* i_inout, int* out_cls_idx)
 {
@@ -104,6 +193,10 @@ static enum FisktaErr parse_char_class(ReB* b, FisktaString pat, size_t* i_inout
     ReClass cls;
     cls_clear(&cls);
     int negated = 0;
+
+    if (i >= pat.len) {
+        return FISKTA_E_PARSE;
+    }
 
     if (pat.bytes[i] == ']') {
         return FISKTA_E_PARSE; // empty
@@ -113,10 +206,15 @@ static enum FisktaErr parse_char_class(ReB* b, FisktaString pat, size_t* i_inout
     if (pat.bytes[i] == '^') {
         negated = 1;
         i++;
+        if (i >= pat.len) {
+            return FISKTA_E_PARSE;
+        }
     }
 
     while (i < pat.len && pat.bytes[i] != ']') {
-        unsigned char a;
+        unsigned char a = 0;
+        bool is_single_char = false;
+
         if (pat.bytes[i] == '\\') {
             ++i;
             if (i >= pat.len) {
@@ -125,62 +223,66 @@ static enum FisktaErr parse_char_class(ReB* b, FisktaString pat, size_t* i_inout
             switch (pat.bytes[i]) {
             case 'd':
                 cls_set_digit(&cls);
+                ++i;
                 break;
             case 'D': { // non-digits: set all then clear digits
-                for (int v = 0; v < 256; ++v) {
-                    cls_set(&cls, (unsigned char)v);
-                }
                 ReClass d;
                 cls_clear(&d);
                 cls_set_digit(&d);
                 for (int bit = 0; bit < 32; ++bit) {
-                    cls.bits[bit] &= (unsigned char)~d.bits[bit];
+                    cls.bits[bit] |= (unsigned char)~d.bits[bit];
                 }
+                ++i;
             } break;
             case 'w':
                 cls_set_word(&cls);
+                ++i;
                 break;
             case 'W': {
-                for (int v = 0; v < 256; ++v) {
-                    cls_set(&cls, (unsigned char)v);
-                }
                 ReClass w;
                 cls_clear(&w);
                 cls_set_word(&w);
                 for (int bit = 0; bit < 32; ++bit) {
-                    cls.bits[bit] &= (unsigned char)~w.bits[bit];
+                    cls.bits[bit] |= (unsigned char)~w.bits[bit];
                 }
+                ++i;
             } break;
             case 's':
                 cls_set_ws(&cls);
+                ++i;
                 break;
             case 'S': {
-                for (int v = 0; v < 256; ++v) {
-                    cls_set(&cls, (unsigned char)v);
-                }
                 ReClass ws;
                 cls_clear(&ws);
                 cls_set_ws(&ws);
                 for (int bit = 0; bit < 32; ++bit) {
-                    cls.bits[bit] &= (unsigned char)~ws.bits[bit];
+                    cls.bits[bit] |= (unsigned char)~ws.bits[bit];
                 }
+                ++i;
             } break;
-            default:
-                cls_set(&cls, (unsigned char)pat.bytes[i]);
-                break;
+            default: {
+                enum FisktaErr esc_err = parse_re_escape_byte(pat, &i, &a);
+                if (esc_err != FISKTA_E_OK) {
+                    return esc_err;
+                }
+                is_single_char = true;
+            } break;
             }
-            ++i;
         } else {
             a = (unsigned char)pat.bytes[i++];
+            is_single_char = true;
+        }
+
+        if (is_single_char) {
             if (i < pat.len && pat.bytes[i] == '-' && i + 1 < pat.len && pat.bytes[i + 1] != ']') {
                 unsigned char bch;
                 ++i;
                 if (pat.bytes[i] == '\\') {
                     ++i;
-                    if (i >= pat.len) {
-                        return FISKTA_E_PARSE;
+                    enum FisktaErr esc_err = parse_re_escape_byte(pat, &i, &bch);
+                    if (esc_err != FISKTA_E_OK) {
+                        return esc_err;
                     }
-                    bch = (unsigned char)pat.bytes[i++];
                 } else {
                     bch = (unsigned char)pat.bytes[i++];
                 }
@@ -197,15 +299,9 @@ static enum FisktaErr parse_char_class(ReB* b, FisktaString pat, size_t* i_inout
 
     // Apply negation if needed
     if (negated) {
-        ReClass negated_cls;
-        cls_clear(&negated_cls);
-        for (int v = 0; v < 256; ++v) {
-            cls_set(&negated_cls, (unsigned char)v);
-        }
         for (int bit = 0; bit < 32; ++bit) {
-            negated_cls.bits[bit] &= (unsigned char)~cls.bits[bit];
+            cls.bits[bit] = (unsigned char)~cls.bits[bit];
         }
-        cls = negated_cls;
     }
 
     int cls_idx;
@@ -222,7 +318,7 @@ static enum FisktaErr parse_char_class(ReB* b, FisktaString pat, size_t* i_inout
  * PATTERN COMPILATION *
  ***********************/
 
-static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bool* out_nullable);
+static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bool* out_nullable, int depth);
 
 // Syntactic nullability analysis - determines if pattern can match empty string
 // without actually compiling it. Returns true if pattern is nullable.
@@ -249,6 +345,10 @@ static bool is_pattern_nullable_impl(FisktaString pat, size_t len, int depth)
     for (size_t j = 0; j < len; ++j) {
         if (pat.bytes[j] == '\\') {
             ++j; // Skip escaped char
+            continue;
+        }
+        if (pat.bytes[j] == '[') {
+            j = skip_char_class(pat.bytes, len, j);
             continue;
         }
         if (pat.bytes[j] == '(') {
@@ -386,6 +486,8 @@ static bool is_pattern_nullable_impl(FisktaString pat, size_t len, int depth)
             while (j < len && group_depth > 0) {
                 if (pat.bytes[j] == '\\') {
                     ++j;
+                } else if (pat.bytes[j] == '[') {
+                    j = skip_char_class(pat.bytes, len, j);
                 } else if (pat.bytes[j] == '(') {
                     ++group_depth;
                 } else if (pat.bytes[j] == ')') {
@@ -493,9 +595,14 @@ static bool is_pattern_nullable(FisktaString pat, size_t len)
 // Compiles pat[0..len) into `b` without emitting RI_MATCH.
 // Uses N-1 splits so there is no epsilon path that skips all alts.
 // If out_nullable is non-NULL, sets *out_nullable to true if pattern can match empty string.
-static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len, bool* out_nullable)
+static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len, bool* out_nullable, int rec_depth)
 {
-    // 1) Collect top-level alternatives (respect escapes/parentheses)
+    if (rec_depth > MAX_RE_COMPILE_DEPTH) {
+        error_set(FISKTA_E_CAPACITY, -1, "regex: grouping nesting too deep (max %d)", MAX_RE_COMPILE_DEPTH);
+        return FISKTA_E_CAPACITY;
+    }
+
+    // 1) Collect top-level alternatives (respect escapes/brackets/parentheses)
     int depth = 0;
     int nalt = 1;
     for (size_t j = 0; j < len; ++j) {
@@ -503,6 +610,10 @@ static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len,
             if (j + 1 < len) {
                 ++j;
             }
+            continue;
+        }
+        if (pat.bytes[j] == '[') {
+            j = skip_char_class(pat.bytes, len, j);
             continue;
         }
         if (pat.bytes[j] == '(') {
@@ -522,7 +633,7 @@ static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len,
         bool sequence_nullable = true;
         while (i < len) {
             bool atom_nullable = false;
-            enum FisktaErr e = compile_atom(b, tmp_bytes, &i, &atom_nullable);
+            enum FisktaErr e = compile_atom(b, tmp_bytes, &i, &atom_nullable, rec_depth + 1);
             if (e != FISKTA_E_OK) {
                 return e;
             }
@@ -565,6 +676,10 @@ static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len,
             }
             continue;
         }
+        if (pat.bytes[j] == '[') {
+            j = skip_char_class(pat.bytes, len, j);
+            continue;
+        }
         if (pat.bytes[j] == '(') {
             ++depth;
         } else if (pat.bytes[j] == ')') {
@@ -599,7 +714,7 @@ static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len,
         bool this_alt_nullable = true;
         while (pi < alen[i]) {
             bool atom_nullable = false;
-            e = compile_atom(b, frag_bytes, &pi, &atom_nullable);
+            e = compile_atom(b, frag_bytes, &pi, &atom_nullable, rec_depth + 1);
             if (e != FISKTA_E_OK) {
                 err = e;
                 goto cleanup;
@@ -626,7 +741,7 @@ static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len,
     bool last_alt_nullable = true;
     while (pi < alen[nalt - 1]) {
         bool atom_nullable = false;
-        e = compile_atom(b, last_bytes, &pi, &atom_nullable);
+        e = compile_atom(b, last_bytes, &pi, &atom_nullable, rec_depth + 1);
         if (e != FISKTA_E_OK) {
             err = e;
             goto cleanup;
@@ -700,14 +815,14 @@ static enum FisktaErr parse_quantifier(FisktaString pat, size_t* i_inout, int* m
     } else if (q == '{') {
         // Parse {n,m} quantifier
         i++; // skip '{'
-        if (i >= pat.len || !isdigit(pat.bytes[i])) {
+        if (i >= pat.len || !isdigit((unsigned char)pat.bytes[i])) {
             error_set(FISKTA_E_PARSE, -1, "invalid quantifier syntax");
             return FISKTA_E_PARSE;
         }
 
         // Parse minimum count
         *min_count = 0;
-        while (i < pat.len && isdigit(pat.bytes[i])) {
+        while (i < pat.len && isdigit((unsigned char)pat.bytes[i])) {
             // Check for overflow before multiplication
             // Safe limit: (INT_MAX - 9) / 10 to ensure count * 10 + digit fits in int
             if (*min_count > (INT_MAX - 9) / 10) {
@@ -736,10 +851,10 @@ static enum FisktaErr parse_quantifier(FisktaString pat, size_t* i_inout, int* m
                 // {n,} - n or more times
                 *max_count = -1; // unlimited
                 i++;
-            } else if (isdigit(pat.bytes[i])) {
+            } else if (isdigit((unsigned char)pat.bytes[i])) {
                 // {n,m} - between n and m times
                 *max_count = 0;
-                while (i < pat.len && isdigit(pat.bytes[i])) {
+                while (i < pat.len && isdigit((unsigned char)pat.bytes[i])) {
                     // Check for overflow before multiplication
                     if (*max_count > (INT_MAX - 9) / 10) {
                         error_set(FISKTA_E_PARSE, -1, "quantifier value too large");
@@ -766,7 +881,7 @@ static enum FisktaErr parse_quantifier(FisktaString pat, size_t* i_inout, int* m
 
     // Validate quantifier bounds
     if (*is_quantified) {
-        if (*max_count > 0 && *min_count > *max_count) {
+        if (*max_count >= 0 && *min_count > *max_count) {
             error_set(FISKTA_E_PARSE, -1, "quantifier bounds inverted {%d,%d}", *min_count, *max_count);
             return FISKTA_E_PARSE;
         }
@@ -781,10 +896,71 @@ static enum FisktaErr parse_quantifier(FisktaString pat, size_t* i_inout, int* m
     return FISKTA_E_OK;
 }
 
+// Emit counter-loop epilogue (INC + SPLIT + optional CHECK/JMP + CHECK_MIN) and patch optional entry skip.
+static enum FisktaErr emit_counter_loop_tail(ReB* b, int counter_id, int loop_start,
+    int entry_split_pc, int min_count, int max_count, bool is_lazy)
+{
+    enum FisktaErr e = emit_inst(b, RI_COUNTER_INC, counter_id, 0, 0, -1, NULL);
+    if (e != FISKTA_E_OK) {
+        return e;
+    }
+
+    int split_pc;
+    unsigned char flags = (unsigned char)(0x01 | (is_lazy ? 0x02 : 0x00));
+    e = emit_inst(b, RI_SPLIT, -1, -1, flags, -1, &split_pc);
+    if (e != FISKTA_E_OK) {
+        return e;
+    }
+
+    int loop_branch = b->nins;
+    if (max_count >= 0) {
+        e = emit_inst(b, RI_COUNTER_CHECK, counter_id, max_count, 0, -1, NULL);
+        if (e != FISKTA_E_OK) {
+            return e;
+        }
+    }
+    e = emit_inst(b, RI_JMP, loop_start, 0, 0, -1, NULL);
+    if (e != FISKTA_E_OK) {
+        return e;
+    }
+
+    int exit_branch = b->nins;
+    e = emit_inst(b, RI_COUNTER_CHECK_MIN, counter_id, min_count, 0, -1, NULL);
+    if (e != FISKTA_E_OK) {
+        return e;
+    }
+
+    if (is_lazy) {
+        b->ins[split_pc].x = exit_branch;
+        b->ins[split_pc].y = loop_branch;
+    } else {
+        b->ins[split_pc].x = loop_branch;
+        b->ins[split_pc].y = exit_branch;
+    }
+
+    if (entry_split_pc >= 0) {
+        int after_loop = b->nins;
+        if (is_lazy) {
+            b->ins[entry_split_pc].x = after_loop;
+            b->ins[entry_split_pc].y = loop_start;
+        } else {
+            b->ins[entry_split_pc].x = loop_start;
+            b->ins[entry_split_pc].y = after_loop;
+        }
+    }
+
+    return FISKTA_E_OK;
+}
+
 // Compile a single regex atom (+ optional quantifier)
 // If out_nullable is non-NULL, sets *out_nullable to true if atom can match empty string.
-static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bool* out_nullable)
+static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bool* out_nullable, int rec_depth)
 {
+    if (rec_depth > MAX_RE_COMPILE_DEPTH) {
+        error_set(FISKTA_E_CAPACITY, -1, "regex: grouping nesting too deep (max %d)", MAX_RE_COMPILE_DEPTH);
+        return FISKTA_E_CAPACITY;
+    }
+
     size_t i = *i_inout;
     if (i >= pat.len) {
         return FISKTA_E_PARSE;
@@ -813,6 +989,13 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                     continue;
                 }
                 return FISKTA_E_PARSE;
+            }
+            if (pat.bytes[j] == '[') {
+                j = skip_char_class(pat.bytes, pat.len, j);
+                if (j < pat.len) {
+                    j++; // skip closing ']'
+                }
+                continue;
             }
             if (pat.bytes[j] == '(') {
                 depth++;
@@ -865,7 +1048,7 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
         if (!is_quantified) {
             // No quantifier - just compile the group and propagate its nullability
             bool group_nullable = false;
-            e = compile_alt_sequence(b, inner, inner_len, &group_nullable);
+            e = compile_alt_sequence(b, inner, inner_len, &group_nullable, rec_depth + 1);
             if (e != FISKTA_E_OK) {
                 return e;
             }
@@ -877,47 +1060,35 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
         }
 
         // For quantified groups, check if the result would be nullable
-        // Quantifier-level nullability: {0}, {0,n}, *, ? always make result nullable
-        // regardless of inner pattern
         bool quantifier_makes_nullable = (min_count == 0);
-
-        // Use syntactic nullable analysis to check inner pattern
-        // This correctly handles nested {0} patterns without compilation
         bool inner_nullable = is_pattern_nullable(inner, inner_len);
 
         // Reject unbounded or very large quantifiers on nullable patterns
-        // Unbounded means max_count == -1 (infinite upper bound)
-        // Very large means max_count > 1000 (effectively unbounded for nullable patterns)
-        // Examples: (a*)*, (a*)+, (a*){5,}, (\W?){10,}, ((x{0})){0,999999}
         if (inner_nullable && (max_count == -1 || max_count > 1000)) {
             error_set(FISKTA_E_PARSE, -1,
                 "regex: unbounded or very large quantifier on nullable pattern (can match empty string repeatedly)");
             return FISKTA_E_PARSE;
         }
 
-        // Handle group quantifiers with counter-based approach
-        // This achieves true 0% capacity errors by avoiding expansion
-
         // Special case: {0} - emit nothing (no counter needed)
         if (max_count == 0) {
             *i_inout = k;
             if (out_nullable) {
-                *out_nullable = quantifier_makes_nullable; // Always true for {0}
+                *out_nullable = true;
             }
             return FISKTA_E_OK;
         }
 
         // Special case: {1} - compile group once (no counter needed)
         if (min_count == 1 && max_count == 1) {
-            e = compile_alt_sequence(b, inner, inner_len, NULL);
+            bool group_nullable = false;
+            e = compile_alt_sequence(b, inner, inner_len, &group_nullable, rec_depth + 1);
             if (e != FISKTA_E_OK) {
                 return e;
             }
             *i_inout = k;
-            // {1} preserves inner nullability (but we'd need to check it)
-            // Since we don't have it and {1} with min=1, result is not nullable from quantifier
             if (out_nullable) {
-                *out_nullable = false; // {1} doesn't make nullable
+                *out_nullable = group_nullable;
             }
             return FISKTA_E_OK;
         }
@@ -925,13 +1096,12 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
         if (min_count == 0 && max_count == 1) {
             // ? quantifier - split(take, skip) for greedy; split(skip, take) for lazy
             int split_pc;
-            // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-            e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
+            e = emit_inst(b, RI_SPLIT, -1, -1, (unsigned char)(0x01 | (is_lazy ? 0x02 : 0x00)), -1, &split_pc);
             if (e != FISKTA_E_OK) {
                 return e;
             }
             int group_start = b->nins;
-            e = compile_alt_sequence(b, inner, inner_len, NULL);
+            e = compile_alt_sequence(b, inner, inner_len, NULL, rec_depth + 1);
             if (e != FISKTA_E_OK) {
                 return e;
             }
@@ -943,138 +1113,58 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 b->ins[split_pc].y = b->nins; // skip second
             }
             if (out_nullable) {
-                *out_nullable = quantifier_makes_nullable; // Always true for ?
+                *out_nullable = true;
             }
-        } else if (max_count == -1) {
-            // {n,} or + or * - use counter-based loop (no pre-expansion)
-            // Note: nullable patterns already rejected above
-            if (min_count == 0) {
-                // * quantifier - split(loop, stop) for greedy; split(stop, loop) for lazy
-                int split_pc;
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                int group_start = b->nins;
-                e = compile_alt_sequence(b, inner, inner_len, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                int jmp_pc;
-                e = emit_inst(b, RI_JMP, split_pc, 0, 0, -1, &jmp_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                if (is_lazy) {
-                    b->ins[split_pc].x = b->nins; // stop first -> lazy
-                    b->ins[split_pc].y = group_start; // loop second
-                } else {
-                    b->ins[split_pc].x = group_start; // loop first -> greedy
-                    b->ins[split_pc].y = b->nins; // stop second
-                }
-                if (out_nullable) {
-                    *out_nullable = quantifier_makes_nullable; // True for *
-                }
-            } else if (min_count == 1) {
-                // + quantifier - split(loop, stop) for greedy; split(stop, loop) for lazy
-                e = compile_alt_sequence(b, inner, inner_len, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                int split_pc;
-                // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                int group_start = b->nins;
-                e = compile_alt_sequence(b, inner, inner_len, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                int jmp_pc;
-                e = emit_inst(b, RI_JMP, split_pc, 0, 0, -1, &jmp_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                if (is_lazy) {
-                    b->ins[split_pc].x = b->nins; // stop first -> lazy
-                    b->ins[split_pc].y = group_start; // loop second
-                } else {
-                    b->ins[split_pc].x = group_start; // loop first -> greedy
-                    b->ins[split_pc].y = b->nins; // stop second
-                }
-                if (out_nullable) {
-                    *out_nullable = quantifier_makes_nullable; // False for +
-                }
+        } else if (max_count == -1 && min_count == 0) {
+            // * quantifier - split(loop, stop) for greedy; split(stop, loop) for lazy
+            int split_pc;
+            e = emit_inst(b, RI_SPLIT, -1, -1, (unsigned char)(0x01 | (is_lazy ? 0x02 : 0x00)), -1, &split_pc);
+            if (e != FISKTA_E_OK) {
+                return e;
+            }
+            int group_start = b->nins;
+            e = compile_alt_sequence(b, inner, inner_len, NULL, rec_depth + 1);
+            if (e != FISKTA_E_OK) {
+                return e;
+            }
+            e = emit_inst(b, RI_JMP, split_pc, 0, 0, -1, NULL);
+            if (e != FISKTA_E_OK) {
+                return e;
+            }
+            if (is_lazy) {
+                b->ins[split_pc].x = b->nins; // stop first -> lazy
+                b->ins[split_pc].y = group_start; // loop second
             } else {
-                // {n,} where n >= 2 - use counter-based loop
-                int counter_id = b->next_counter_id++;
-                if (counter_id >= MAX_RE_COUNTERS) {
-                    error_set(FISKTA_E_CAPACITY, -1,
-                        "regex: too many quantified groups in pattern (max %d); reduce nesting or use simpler quantifiers",
-                        MAX_RE_COUNTERS);
-                    return FISKTA_E_CAPACITY;
-                }
-
-                // COUNTER_RESET: initialize counter to 0
-                e = emit_inst(b, RI_COUNTER_RESET, counter_id, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Loop: pattern, INC, SPLIT->(loop | CHECK_MIN+exit)
-                int loop_start = b->nins;
-
-                // Emit the pattern once
-                e = compile_alt_sequence(b, inner, inner_len, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Increment counter after successful match
-                e = emit_inst(b, RI_COUNTER_INC, counter_id, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                if (out_nullable) {
-                    *out_nullable = quantifier_makes_nullable; // False for {n,} where n>=2
-                }
-
-                // SPLIT: split(loop, exit) for greedy; split(exit, loop) for lazy
-                int split_pc;
-                // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // First branch: loop unconditionally (no max limit)
-                int loop_branch = b->nins;
-                e = emit_inst(b, RI_JMP, loop_start, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Second branch: check minimum before exiting
-                int exit_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK_MIN, counter_id, min_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Wire up SPLIT
-                if (is_lazy) {
-                    b->ins[split_pc].x = exit_branch; // lazy: try to exit first
-                    b->ins[split_pc].y = loop_branch; // or loop
-                } else {
-                    b->ins[split_pc].x = loop_branch; // greedy: try to loop first
-                    b->ins[split_pc].y = exit_branch; // or exit
-                }
+                b->ins[split_pc].x = group_start; // loop first -> greedy
+                b->ins[split_pc].y = b->nins; // stop second
             }
-        } else if (max_count > 1) {
-            // Bounded {n,m} or {n} - use counter-based loop
-            // These are safe even with nullable patterns (bounded)
+            if (out_nullable) {
+                *out_nullable = true;
+            }
+        } else if (max_count == -1 && min_count == 1) {
+            // + quantifier - compile body once, then split(loop, stop) / split(stop, loop)
+            int group_start = b->nins;
+            e = compile_alt_sequence(b, inner, inner_len, NULL, rec_depth + 1);
+            if (e != FISKTA_E_OK) {
+                return e;
+            }
+            int split_pc;
+            e = emit_inst(b, RI_SPLIT, -1, -1, (unsigned char)(0x01 | (is_lazy ? 0x02 : 0x00)), -1, &split_pc);
+            if (e != FISKTA_E_OK) {
+                return e;
+            }
+            if (is_lazy) {
+                b->ins[split_pc].x = b->nins; // stop first -> lazy
+                b->ins[split_pc].y = group_start; // loop second
+            } else {
+                b->ins[split_pc].x = group_start; // loop first -> greedy
+                b->ins[split_pc].y = b->nins; // stop second
+            }
+            if (out_nullable) {
+                *out_nullable = inner_nullable;
+            }
+        } else {
+            // {n,} (n >= 2), {n} (n >= 2), or {n,m} (m >= 2) - counter-based loop
             int counter_id = b->next_counter_id++;
             if (counter_id >= MAX_RE_COUNTERS) {
                 error_set(FISKTA_E_CAPACITY, -1,
@@ -1083,103 +1173,32 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return FISKTA_E_CAPACITY;
             }
 
-            // COUNTER_RESET: initialize counter to 0
             e = emit_inst(b, RI_COUNTER_RESET, counter_id, 0, 0, -1, NULL);
             if (e != FISKTA_E_OK) {
                 return e;
             }
 
-            // Loop: pattern, INC, SPLIT->(CHECK+JMP | continue)
+            int entry_split_pc = -1;
+            if (min_count == 0) {
+                e = emit_inst(b, RI_SPLIT, -1, -1, (unsigned char)(0x01 | (is_lazy ? 0x02 : 0x00)), -1, &entry_split_pc);
+                if (e != FISKTA_E_OK) {
+                    return e;
+                }
+            }
+
             int loop_start = b->nins;
-
-            // Emit the pattern once
-            e = compile_alt_sequence(b, inner, inner_len, NULL);
+            e = compile_alt_sequence(b, inner, inner_len, NULL, rec_depth + 1);
             if (e != FISKTA_E_OK) {
                 return e;
             }
 
-            // Increment counter after successful match
-            e = emit_inst(b, RI_COUNTER_INC, counter_id, 0, 0, -1, NULL);
+            e = emit_counter_loop_tail(b, counter_id, loop_start, entry_split_pc, min_count, max_count, is_lazy);
             if (e != FISKTA_E_OK) {
                 return e;
             }
-            // Bounded quantifiers: nullable if min_count == 0
+
             if (out_nullable) {
-                *out_nullable = quantifier_makes_nullable;
-            }
-
-            // For exact count: use SPLIT to decide between looping and exiting
-            if (max_count == min_count) {
-                // SPLIT: split(loop, exit) for greedy; split(exit, loop) for lazy
-                int split_pc;
-                // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // First branch: check if we can loop, then jump
-                int check_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK, counter_id, max_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                e = emit_inst(b, RI_JMP, loop_start, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Second branch: check minimum before exit
-                int exit_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK_MIN, counter_id, min_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Wire up SPLIT
-                if (is_lazy) {
-                    b->ins[split_pc].x = exit_branch; // lazy: try to exit first
-                    b->ins[split_pc].y = check_branch; // or loop
-                } else {
-                    b->ins[split_pc].x = check_branch; // greedy: try to loop first
-                    b->ins[split_pc].y = exit_branch; // or exit
-                }
-            } else {
-                // Range {n,m} where n < m
-                // SPLIT: split(loop, exit) for greedy; split(exit, loop) for lazy
-                int split_pc;
-                // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // First branch: check if we can loop, then jump
-                int check_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK, counter_id, max_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                e = emit_inst(b, RI_JMP, loop_start, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Second branch: check minimum before exit
-                int exit_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK_MIN, counter_id, min_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Wire up SPLIT
-                if (is_lazy) {
-                    b->ins[split_pc].x = exit_branch; // lazy: try to exit first
-                    b->ins[split_pc].y = check_branch; // or loop
-                } else {
-                    b->ins[split_pc].x = check_branch; // greedy: try to loop first
-                    b->ins[split_pc].y = exit_branch; // or exit
-                }
+                *out_nullable = quantifier_makes_nullable || inner_nullable;
             }
         }
 
@@ -1294,36 +1313,17 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
             }
             ak = A_CLASS;
         } break;
-        case 'n':
-            ch = '\n';
+        default: {
+            enum FisktaErr esc_err = parse_re_escape_byte(pat, &i, &ch);
+            if (esc_err != FISKTA_E_OK) {
+                return esc_err;
+            }
             ak = A_CHAR;
-            break;
-        case 't':
-            ch = '\t';
-            ak = A_CHAR;
-            break;
-        case 'r':
-            ch = '\r';
-            ak = A_CHAR;
-            break;
-        case 'f':
-            ch = '\f';
-            ak = A_CHAR;
-            break;
-        case 'v':
-            ch = '\v';
-            ak = A_CHAR;
-            break;
-        case '0':
-            ch = '\0';
-            ak = A_CHAR;
-            break;
-        default:
-            ch = (unsigned char)pat.bytes[i];
-            ak = A_CHAR;
-            break;
+            goto escape_done;
+        }
         }
         i++;
+    escape_done:;
     } else {
         ch = (unsigned char)pat.bytes[i];
         // Check for bare quantifiers at pattern start
@@ -1542,6 +1542,14 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
 
+            int entry_split_pc = -1;
+            if (min_count == 0) {
+                e = emit_inst(b, RI_SPLIT, -1, -1, (unsigned char)(0x01 | (is_lazy ? 0x02 : 0x00)), -1, &entry_split_pc);
+                if (e != FISKTA_E_OK) {
+                    return e;
+                }
+            }
+
             // Loop: atom, INC, SPLIT->(CHECK+JMP | continue)
             int loop_start = b->nins;
 
@@ -1563,116 +1571,9 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
 
-            // Increment counter after successful match
-            e = emit_inst(b, RI_COUNTER_INC, counter_id, 0, 0, -1, NULL);
+            e = emit_counter_loop_tail(b, counter_id, loop_start, entry_split_pc, min_count, max_count, is_lazy);
             if (e != FISKTA_E_OK) {
                 return e;
-            }
-
-            if (max_count == -1) {
-                // Unbounded: {n,} - loop forever (no max limit)
-                // SPLIT: split(loop, exit) for greedy; split(exit, loop) for lazy
-                int split_pc;
-                // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // First branch: loop unconditionally (no max limit)
-                int loop_branch = b->nins;
-                e = emit_inst(b, RI_JMP, loop_start, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Second branch: check minimum before exiting
-                int exit_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK_MIN, counter_id, min_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Wire up SPLIT
-                if (is_lazy) {
-                    b->ins[split_pc].x = exit_branch; // lazy: try to exit first
-                    b->ins[split_pc].y = loop_branch; // or loop
-                } else {
-                    b->ins[split_pc].x = loop_branch; // greedy: try to loop first
-                    b->ins[split_pc].y = exit_branch; // or exit
-                }
-            } else if (max_count == min_count) {
-                // Exact count: {n} - loop exactly n times
-                // SPLIT: split(loop, exit) for greedy; split(exit, loop) for lazy
-                int split_pc;
-                // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // First branch: check if we can loop, then jump
-                int check_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK, counter_id, max_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                e = emit_inst(b, RI_JMP, loop_start, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Second branch: exit (must meet exact count)
-                int exit_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK_MIN, counter_id, min_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Wire up SPLIT
-                if (is_lazy) {
-                    b->ins[split_pc].x = exit_branch; // lazy: try to exit first
-                    b->ins[split_pc].y = check_branch; // or loop
-                } else {
-                    b->ins[split_pc].x = check_branch; // greedy: try to loop first
-                    b->ins[split_pc].y = exit_branch; // or exit
-                }
-            } else {
-                // Range: {n,m} - loop between n and m times
-                // SPLIT: split(loop, exit) for greedy; split(exit, loop) for lazy
-                int split_pc;
-                // ch: bit0=repeat(1), bit1=lazy(if is_lazy)
-                e = emit_inst(b, RI_SPLIT, -1, -1, 0x01 | (is_lazy ? 0x02 : 0x00), -1, &split_pc);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // First branch: check max, then jump back
-                int check_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK, counter_id, max_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-                e = emit_inst(b, RI_JMP, loop_start, 0, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Second branch: check minimum and continue
-                int exit_branch = b->nins;
-                e = emit_inst(b, RI_COUNTER_CHECK_MIN, counter_id, min_count, 0, -1, NULL);
-                if (e != FISKTA_E_OK) {
-                    return e;
-                }
-
-                // Wire up SPLIT
-                if (is_lazy) {
-                    b->ins[split_pc].x = exit_branch; // lazy: try to exit first
-                    b->ins[split_pc].y = check_branch; // or loop
-                } else {
-                    b->ins[split_pc].x = check_branch; // greedy: try to loop first
-                    b->ins[split_pc].y = exit_branch; // or exit
-                }
             }
         }
     }
@@ -1694,9 +1595,6 @@ enum FisktaErr re_compile_into(FisktaString pattern,
     ReInst* ins_base, int ins_cap, int* ins_used,
     ReClass* cls_base, int cls_cap, int* cls_used)
 {
-    if (getenv("FISKTA_TRACE_COMPILE")) {
-        fprintf(stderr, "TRACE COMPILE begin pattern='%.*s'\n", (int)pattern.len, pattern.bytes);
-    }
     ReB b = { 0 };
     b.out = out;
     b.pattern = pattern;
@@ -1718,7 +1616,7 @@ enum FisktaErr re_compile_into(FisktaString pattern,
     }
 
     // Always use the proven single-pass emitter (with nested alternation via compile_alt_sequence)
-    // First, check top-level alternation
+    // First, check top-level alternation (skipping escapes and [...] character classes)
     int depth = 0;
     int has_bar = 0;
     for (size_t j = 0; j < pattern.len; ++j) {
@@ -1726,6 +1624,10 @@ enum FisktaErr re_compile_into(FisktaString pattern,
             if (j + 1 < pattern.len) {
                 j++;
             }
+            continue;
+        }
+        if (pattern.bytes[j] == '[') {
+            j = skip_char_class(pattern.bytes, pattern.len, j);
             continue;
         }
         if (pattern.bytes[j] == '(') {
@@ -1741,13 +1643,13 @@ enum FisktaErr re_compile_into(FisktaString pattern,
     if (!has_bar) {
         size_t i = 0;
         while (i < pattern.len) {
-            enum FisktaErr e = compile_atom(&b, pattern, &i, NULL);
+            enum FisktaErr e = compile_atom(&b, pattern, &i, NULL, 0);
             if (e != FISKTA_E_OK) {
                 return e;
             }
         }
     } else {
-        enum FisktaErr e2 = compile_alt_sequence(&b, pattern, pattern.len, NULL);
+        enum FisktaErr e2 = compile_alt_sequence(&b, pattern, pattern.len, NULL, 0);
         if (e2 != FISKTA_E_OK) {
             return e2;
         }
@@ -1771,9 +1673,6 @@ enum FisktaErr re_compile_into(FisktaString pattern,
     }
     if (cls_used) {
         *cls_used = cls_start + b.ncls;
-    }
-    if (getenv("FISKTA_TRACE_COMPILE")) {
-        fprintf(stderr, "TRACE COMPILE pattern='%.*s' nins=%d\n", (int)pattern.len, pattern.bytes, b.nins);
     }
     return FISKTA_E_OK;
 }
