@@ -417,6 +417,57 @@ static void test_compiler_regressions(unsigned char* sbuf)
     io_close(&io_bs);
 }
 
+static void test_vm_regressions(unsigned char* sbuf)
+{
+    File io_aab, io_aaab, io_ababx, io_nl_nonempty, io_nl_empty, io_nl_bol, io_budget;
+
+    if (io_open_buffer(&io_aab, (const unsigned char*)"aab", 3, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+    if (io_open_buffer(&io_aaab, (const unsigned char*)"aaab", 4, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+    if (io_open_buffer(&io_ababx, (const unsigned char*)"ababx", 5, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+    if (io_open_buffer(&io_nl_nonempty, (const unsigned char*)"a\nb", 3, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+    if (io_open_buffer(&io_nl_empty, (const unsigned char*)"a\n\nb", 4, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+    if (io_open_buffer(&io_nl_bol, (const unsigned char*)"x\na", 3, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+
+    unsigned char xbuf[200];
+    memset(xbuf, 'X', sizeof(xbuf));
+    if (io_open_buffer(&io_budget, xbuf, sizeof(xbuf), sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
+        return;
+
+    // Overlapping partial match starts must not be skipped
+    run_test("vm-overlap-ab-in-aab", &io_aab, "ab", DIR_FWD, 0, 3,
+        1000000, FISKTA_E_OK, 1, 3);
+    run_test("vm-overlap-aab-in-aaab", &io_aaab, "aab", DIR_FWD, 0, 4,
+        1000000, FISKTA_E_OK, 1, 4);
+    run_test("vm-overlap-opt-group", &io_ababx, "(ab)?x", DIR_FWD, 0, 5,
+        1000000, FISKTA_E_OK, 2, 5);
+
+    // Anchor evaluation at exact thread position (no off-by-one)
+    run_test("vm-anchor-empty-line-miss", &io_nl_nonempty, "^$", DIR_FWD, 0, 3,
+        1000000, FISKTA_E_NO_MATCH, 0, 0);
+    run_test("vm-anchor-empty-line-hit", &io_nl_empty, "^$", DIR_FWD, 0, 4,
+        1000000, FISKTA_E_OK, 2, 2);
+    run_test("vm-anchor-bol-after-newline", &io_nl_bol, "\\n^a", DIR_FWD, 0, 3,
+        1000000, FISKTA_E_OK, 1, 3);
+
+    // Shared work budget across backward restarts still triggers FISKTA_E_CAPACITY
+    run_test("vm-bwd-shared-work-budget", &io_budget, ".+?", DIR_BWD, 0, 200,
+        200, FISKTA_E_CAPACITY, 0, 0);
+
+    io_close(&io_aab);
+    io_close(&io_aaab);
+    io_close(&io_ababx);
+    io_close(&io_nl_nonempty);
+    io_close(&io_nl_empty);
+    io_close(&io_nl_bol);
+    io_close(&io_budget);
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -462,6 +513,7 @@ int main(int argc, char** argv)
     test_backward_multiple(&io_multi);
     test_empty_patterns(&io_basic);
     test_compiler_regressions(sbuf);
+    test_vm_regressions(sbuf);
 
     io_close(&io_basic);
     io_close(&io_rep);

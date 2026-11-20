@@ -149,17 +149,20 @@ def _find_oracle_match(pattern: str, text: str, direction: str) -> re.Match[str]
     compiled = re.compile(pattern, flags=re.ASCII | re.MULTILINE)
     if direction == "fwd":
         m = compiled.search(text)
-        # fiskta does not match zero-width past EOF in empty windows, or at pos == len
-        if m and m.start() < len(text):
+        # fiskta only starts matches strictly inside the half-open window [0, len(text))
+        if m is not None and m.start() < len(text):
             return m
-        return m
-    # True rightmost match: scan every start position from len(text)-1 down to 0
-    # (note: fiskta backward search scans window [0, len) with search_lo < win_hi)
-    for start in range(len(text) - 1, -1, -1):
-        m = compiled.match(text, pos=start)
-        if m is not None:
-            return m
-    return None
+        return None
+    # Backward search replays forward searches, advancing past match-end (or start+1 on empty match).
+    last: re.Match[str] | None = None
+    scan_lo = 0
+    while scan_lo < len(text):
+        m = compiled.search(text, scan_lo)
+        if m is None or m.start() >= len(text):
+            break
+        last = m
+        scan_lo = m.end() if m.end() > m.start() else m.start() + 1
+    return last
 
 
 def gen_oracle_case() -> tuple[str, list[str], bytes, int, bytes]:

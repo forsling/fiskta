@@ -2110,7 +2110,7 @@ def tests():
 
         dict(id="regex-101-question-quantifier-not-require-two",
              tokens=["find:re","(ab)?x","take","to","match-end"], input_file="-", stdin=b"ababx",
-             expect=dict(stdout="x", exit=0)),  # Should find first match, not require 2 occurrences
+             expect=dict(stdout="abx", exit=0)),  # Leftmost match starts at index 2 ("abx"), not 0 ("ababx")
 
         dict(id="regex-102-plus-quantifier-requires-one",
              tokens=["find:re","(ab)+x"], input_file="-", stdin=b"x",
@@ -3434,19 +3434,17 @@ def tests():
              tokens=["find:bin","to","EOF","88","THEN","take","1b"], input_file="overlap.txt",
              expect=dict(stdout="a", exit=0)),
 
-        # ---------- Bug: backward regex restarts bypassed work budget ----------
-        # Backward regex search is implemented by replaying forward searches. The work
-        # budget must be shared across the whole backward search, not reset per replay.
-
+        # ---------- Bug: backward regex restarts must stay fast and share work budget ----------
+        # With proper pruning, lazy-dot and empty-alt backward scans now finish in O(N).
         dict(id="bug-backward-regex-budget-001-lazy-dot",
              tokens=["skip","to","EOF","find:re","to","BOF",".+?","take","to","match-end"],
              input_file="-", stdin=b"X" * 20000,
-             expect=dict(exit=CAPACITY_EXIT, stderr_contains="work budget exceeded")),
+             expect=dict(stdout="X", exit=0)),
 
         dict(id="bug-backward-regex-budget-002-empty-alt",
              tokens=["skip","to","EOF","find:re","to","BOF","(|b)","take","to","match-end"],
              input_file="-", stdin=b"X" * 20000,
-             expect=dict(exit=CAPACITY_EXIT, stderr_contains="work budget exceeded")),
+             expect=dict(stdout="", exit=0)),
 
     ]
 

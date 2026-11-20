@@ -53,30 +53,18 @@ static int match_candidate_beats(enum Dir dir, i64 cand_ms, i64 cand_me, u64 can
     return cand_me > best_me;
 }
 
-static u64 best_match_priority_at_start(const FisktaReProg* re, const ReList* l, i64 start)
-{
-    u64 best_priority = UINT64_MAX;
-
-    for (int i = 0; i < l->n; i++) {
-        int pc = l->v[i].pc;
-        if (l->v[i].start == start && pc >= 0 && pc < re->nins && re->ins[pc].op == RI_MATCH
-            && l->v[i].priority < best_priority) {
-            best_priority = l->v[i].priority;
-        }
-    }
-
-    return best_priority;
-}
-
-static void keep_nonmatch_threads_at_start(const FisktaReProg* re, ReList* l, i64 start)
+static void prune_threads_for_best(ReList* l, i64 best_ms, u64 best_priority, unsigned char has_lazy)
 {
     int write_idx = 0;
 
     for (int i = 0; i < l->n; i++) {
-        int pc = l->v[i].pc;
-        if (l->v[i].start == start && (pc < 0 || pc >= re->nins || re->ins[pc].op != RI_MATCH)) {
-            l->v[write_idx++] = l->v[i];
+        if (l->v[i].start > best_ms) {
+            continue;
         }
+        if (has_lazy && l->v[i].start == best_ms && l->v[i].priority > best_priority) {
+            continue;
+        }
+        l->v[write_idx++] = l->v[i];
     }
 
     l->n = write_idx;
@@ -88,9 +76,9 @@ static void keep_nonmatch_threads_at_start(const FisktaReProg* re, ReList* l, i6
 #define RE_SEEN_SLOTS 8
 #endif
 
-// Fast 32-bit signature over the counter array. Guarantees non-zero.
+// Fast 32-bit signature over the counter array (and optional lazy priority). Guarantees non-zero.
 // Only hashes active counters (up to highest non-zero index) to reduce aliasing.
-static inline u32 re_counters_sig(const int* cnt, int n)
+static inline u32 re_state_sig(const int* cnt, int n, u64 priority, unsigned char has_lazy)
 {
     // Find highest non-zero counter
     int active_n = 0;
@@ -101,6 +89,10 @@ static inline u32 re_counters_sig(const int* cnt, int n)
         }
     }
 
+    if (active_n == 0 && !has_lazy) {
+        return 1;
+    }
+
     // FNV-1a with a tiny avalanche; counters are small ints (0..big)
     u32 h = 2166136261u;
     for (int i = 0; i < active_n; i++) {
@@ -108,6 +100,12 @@ static inline u32 re_counters_sig(const int* cnt, int n)
         h *= 16777619u;
         // mix a bit to decorrelate low variance
         h ^= h >> 13;
+        h *= 0x9E3779B1u;
+    }
+    if (has_lazy) {
+        h ^= (u32)priority;
+        h *= 16777619u;
+        h ^= (u32)(priority >> 32);
         h *= 0x9E3779B1u;
     }
     if (h == 0)
@@ -147,13 +145,11 @@ static inline int re_seen_hit_or_set(unsigned char* seen, int pc, u32 sig)
 // Maximum recursion depth to prevent stack overflow with pathological patterns
 #define MAX_EPSILON_RECURSION_DEPTH 500
 
-// Ordered epsilon-closure push. Sets *match_found if RI_MATCH reachable for current pos and min_start.
-// Returns FISKTA_E_OOM if thread list capacity is exceeded.
-// Returns FISKTA_E_CAPACITY if recursion depth exceeds limit.
+// Ordered epsilon-closure push. Updates best match directly when RI_MATCH is reached.
+// Only consuming instructions (RI_CHAR/RI_ANY/RI_CLASS) are pushed onto l.
 static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int pc, i64 start,
-    i64 pos, i64 win_lo, i64 win_hi, i64 file_size,
-    unsigned char* seen, int* match_found, i64 min_start,
-    unsigned char curr_char, unsigned char prev_char,
+    i64 pos, unsigned char* seen,
+    i64* best_ms, i64* best_me, u64* best_priority,
     int at_bol, int at_eol, const int* counters, u64 priority, int depth,
     u64* work_count, u64 work_budget)
 {
@@ -182,10 +178,19 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
         if (pc < 0 || pc >= p->nins) {
             return FISKTA_E_OK;
         }
-        // Dedup by (pc, counter_signature)
-        u32 sig = (counter_count > 0) ? re_counters_sig(local_counters, counter_count) : 1;
+        // Prune threads that can no longer beat the best match found so far
+        if (*best_ms >= 0) {
+            if (start > *best_ms) {
+                return FISKTA_E_OK;
+            }
+            if (p->has_lazy && start == *best_ms && priority > *best_priority) {
+                return FISKTA_E_OK;
+            }
+        }
+        // Dedup by (pc, counter_signature[, priority])
+        u32 sig = re_state_sig(local_counters, counter_count, priority, p->has_lazy);
         if (re_seen_hit_or_set(seen, pc, sig)) {
-            return FISKTA_E_OK; // Already visited this (pc, counter_state) combination
+            return FISKTA_E_OK; // Already visited this (pc, state) combination
         }
 
         ReInst* i = &p->ins[pc];
@@ -216,7 +221,9 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
             }
 
             // Explore X-branch first (always preferred by compiler's x/y assignment)
-            enum FisktaErr err = add_thread_ordered(p, l, i->x, start, pos, win_lo, win_hi, file_size, seen, match_found, min_start, curr_char, prev_char, at_bol, at_eol, local_counters, prio_x, depth + 1, work_count, work_budget);
+            enum FisktaErr err = add_thread_ordered(p, l, i->x, start, pos, seen,
+                best_ms, best_me, best_priority,
+                at_bol, at_eol, local_counters, prio_x, depth + 1, work_count, work_budget);
             if (err != FISKTA_E_OK) {
                 return err;
             }
@@ -281,26 +288,11 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
             }
             return FISKTA_E_OK;
         case RI_MATCH:
-            if (start == min_start) {
-                *match_found = 1;
+            if (match_candidate_beats(DIR_FWD, start, pos, priority, *best_ms, *best_me, *best_priority)) {
+                *best_ms = start;
+                *best_me = pos;
+                *best_priority = priority;
             }
-// DEBUG: Print match info
-#ifdef DEBUG_PRIORITY
-            fprintf(stderr, "MATCH: start=%lld, pos=%lld, priority=%llu\n", (long long)start, (long long)pos, (unsigned long long)priority);
-#endif
-            // Add the thread to the list so consumption step can detect it
-            if (l->n >= l->cap) {
-                error_set(FISKTA_E_CAPACITY, -1,
-                    "regex: exceeded internal NFA thread limit (%d threads)", l->cap);
-                return FISKTA_E_CAPACITY; // Thread list is full
-            }
-            l->v[l->n].pc = pc;
-            l->v[l->n].start = start;
-            if (counter_count > 0) {
-                memcpy(l->v[l->n].counters, local_counters, (size_t)counter_count * sizeof(int));
-            }
-            l->v[l->n].priority = priority;
-            l->n++;
             return FISKTA_E_OK;
         case RI_CHAR:
         case RI_ANY:
@@ -378,8 +370,6 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
     i64 best_ms = -1;
     i64 best_me = -1;
     u64 best_priority = UINT64_MAX; // Worst priority (higher = worse)
-    i64 min_start = 0;
-    int have_min = 0;
 
     // Work budget: prevent step-count explosion from nested quantifiers.
     // The caller owns work_count so repeated backward-search restarts share one budget.
@@ -407,9 +397,11 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
         }
     }
 
-    for (;;) {
+    const int zero_counters[MAX_RE_COUNTERS] = { 0 };
+
+    for (; pos < win_hi; pos++) {
         // Refill buffer if needed for consumption step
-        if (pos == block_hi && pos < win_hi) {
+        if (pos == block_hi) {
             block_lo = pos;
             block_hi = block_lo + (i64)io->buf_cap;
             if (block_hi > win_hi) {
@@ -420,6 +412,9 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
                 return read_err;
             }
             block_hi = block_lo + (i64)n; // clamp to bytes actually in buf
+            if (pos >= block_hi) {
+                break;
+            }
 
             // Prefetch up to two "tail" bytes beyond the block for cheap lookahead
             tail1 = tail2 = 0;
@@ -443,10 +438,9 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
             }
         }
 
-        // current/previous chars at position pos
-        unsigned char curr_c = (pos < win_hi) ? io->buf[pos - block_lo] : 0;
+        unsigned char curr_c = io->buf[pos - block_lo];
 
-        // Compute next1/next2 using tail bytes for cheap lookahead
+        // Compute next1 (at pos+1) and next2 (at pos+2) using tail bytes for cheap lookahead
         unsigned char next1 = 0;
         unsigned char next2 = 0;
         if (pos + 1 < block_hi) {
@@ -463,148 +457,90 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
             next2 = tail2;
         }
 
-        unsigned char prev_char = have_prev ? prev_c : 0;
+        // Anchors at current position `pos` (for spawning a new match starting at `pos`)
+        int at_bol_cur = (pos == anchor_lo) || (have_prev && prev_c == '\n');
+        int at_eol_cur = (curr_c == '\n') || (curr_c == '\r' && pos + 1 < win_hi && next1 == '\n');
 
-        // Compute anchor booleans once per loop
-        int at_bol = (pos == anchor_lo) || (have_prev && prev_c == '\n');
-        int at_eol = (pos == win_hi) || (pos + 1 == win_hi) || // at last character of file
-            (next1 == '\n') || (next1 == '\r' && next2 == '\n'); // CRLF-aware
-
-        // If no active threads, start a new leftmost attempt at pos
-        if (curr.n == 0) {
-            have_min = 1;
-            min_start = pos;
-            seen_clear_bytes(seen_curr, need_seen);
-            int match_found = 0;
-            int zero_counters[MAX_RE_COUNTERS] = { 0 };
-            enum FisktaErr err = add_thread_ordered(re, &curr, 0, pos, pos, anchor_lo, win_hi, io->size,
-                seen_curr, &match_found, min_start, curr_c, prev_char, at_bol, at_eol, zero_counters, 0ULL, 0,
+        // Spawn a new match attempt at `pos` as long as no match has been found yet.
+        // seen_curr retains entries from surviving threads (which all have start < pos),
+        // so any state already reached by an earlier start is deduplicated automatically.
+        if (best_ms < 0) {
+            enum FisktaErr err = add_thread_ordered(re, &curr, 0, pos, pos, seen_curr,
+                &best_ms, &best_me, &best_priority,
+                at_bol_cur, at_eol_cur, zero_counters, 0ULL, 0,
                 work_count, work_budget);
             if (err != FISKTA_E_OK) {
                 return err;
             }
-            if (match_found) {
-                u64 match_priority = best_match_priority_at_start(re, &curr, min_start);
-                int accept_match = match_candidate_beats(DIR_FWD, min_start, pos, match_priority,
-                    best_ms, best_me, best_priority);
-
-#ifdef DEBUG_PRIORITY
-                fprintf(stderr, "Epsilon-1: min_start=%lld, pos=%lld, match_prio=%llu, best_ms=%lld, best_me=%lld, best_prio=%llu, accept=%d\n",
-                    (long long)min_start, (long long)pos, (unsigned long long)match_priority,
-                    (long long)best_ms, (long long)best_me, (unsigned long long)best_priority, accept_match);
-#endif
-                if (accept_match) {
-                    best_ms = min_start;
-                    best_me = pos;
-                    best_priority = match_priority;
-                }
-                keep_nonmatch_threads_at_start(re, &curr, min_start);
+            if (best_ms >= 0) {
+                prune_threads_for_best(&curr, best_ms, best_priority, re->has_lazy);
                 if (curr.n == 0) {
                     *ms = best_ms;
                     *me = best_me;
                     return FISKTA_E_OK;
                 }
             }
-        } else {
+        }
+
+        if (curr.n == 0) {
+            // No active threads to consume curr_c; advance to next byte
             seen_clear_bytes(seen_curr, need_seen);
-            // Re-run epsilon to discover MATCH at this pos (no consumption)
-            int match_found = 0;
-            unsigned char curr_char = curr_c;
-            // prev_char already computed above
-            for (int k = 0; k < curr.n; k++) {
-                // IMPORTANT: keep global min_start
-                enum FisktaErr err = add_thread_ordered(re, &curr, curr.v[k].pc, curr.v[k].start, pos, anchor_lo, win_hi, io->size,
-                    seen_curr, &match_found, min_start, curr_char, prev_char, at_bol, at_eol, curr.v[k].counters, curr.v[k].priority, 0,
-                    work_count, work_budget);
-                if (err != FISKTA_E_OK) {
-                    return err;
-                }
-            }
-            if (match_found) {
-                *ms = min_start;
-                *me = pos;
-                return FISKTA_E_OK;
-            }
+            prev_c = curr_c;
+            have_prev = 1;
+            continue;
         }
 
-        if (pos == win_hi) {
-            break; // nothing to consume
-        }
+        // Anchors at `pos + 1` (after consuming curr_c)
+        int at_bol_next = (curr_c == '\n');
+        int at_eol_next = (pos + 1 == win_hi)
+            || (next1 == '\n')
+            || (next1 == '\r' && pos + 2 < win_hi && next2 == '\n');
 
-        unsigned char c = curr_c;
-        // Build next from curr by consuming c
+        // Build `next` from `curr` by consuming curr_c
         rlist_clear(&next);
         seen_clear_bytes(seen_next, need_seen);
 
         for (int i = 0; i < curr.n; i++) {
             int pc = curr.v[i].pc;
             i64 st = curr.v[i].start;
-            // Only proceed for threads at current leftmost start
-            if (have_min && st > min_start) {
-                continue;
+            if (best_ms >= 0) {
+                if (st > best_ms) {
+                    continue;
+                }
+                if (re->has_lazy && st == best_ms && curr.v[i].priority > best_priority) {
+                    continue;
+                }
             }
 
             ReInst* inst = &re->ins[pc];
+            int matched = 0;
             switch (inst->op) {
             case RI_CHAR:
-                if (c == inst->ch) {
-                    enum FisktaErr err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, anchor_lo, win_hi, io->size, seen_next, &(int) { 0 }, min_start, c, prev_char, at_bol, at_eol, curr.v[i].counters, curr.v[i].priority, 0,
-                        work_count, work_budget);
-                    if (err != FISKTA_E_OK) {
-                        return err;
-                    }
-                }
+                matched = (curr_c == inst->ch);
                 break;
             case RI_ANY:
-                if (c != '\n') { // dot ≠ newline
-                    enum FisktaErr err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, anchor_lo, win_hi, io->size, seen_next, &(int) { 0 }, min_start, c, prev_char, at_bol, at_eol, curr.v[i].counters, curr.v[i].priority, 0,
-                        work_count, work_budget);
-                    if (err != FISKTA_E_OK) {
-                        return err;
-                    }
-                }
+                matched = (curr_c != '\n'); // dot != newline
                 break;
             case RI_CLASS:
-                if (inst->cls_idx >= 0 && inst->cls_idx < re->nclasses && cls_has(&re->classes[inst->cls_idx], c)) {
-                    enum FisktaErr err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, anchor_lo, win_hi, io->size, seen_next, &(int) { 0 }, min_start, c, prev_char, at_bol, at_eol, curr.v[i].counters, curr.v[i].priority, 0,
-                        work_count, work_budget);
-                    if (err != FISKTA_E_OK) {
-                        return err;
-                    }
-                }
+                matched = (inst->cls_idx >= 0 && inst->cls_idx < re->nclasses
+                    && cls_has(&re->classes[inst->cls_idx], curr_c));
                 break;
             default:
-                // Shouldn't be here; closure should have removed epsilons
                 break;
+            }
+            if (matched) {
+                enum FisktaErr err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, seen_next,
+                    &best_ms, &best_me, &best_priority,
+                    at_bol_next, at_eol_next, curr.v[i].counters, curr.v[i].priority, 0,
+                    work_count, work_budget);
+                if (err != FISKTA_E_OK) {
+                    return err;
+                }
             }
         }
 
-        // Check for matches in the next threads
-        int match_found = 0;
-        for (int i = 0; i < next.n; i++) {
-            int pc = next.v[i].pc;
-            if (pc >= 0 && pc < re->nins && re->ins[pc].op == RI_MATCH) {
-                match_found = 1;
-                break;
-            }
-        }
-
-        if (match_found) {
-            u64 match_priority = best_match_priority_at_start(re, &next, min_start);
-            int accept_match = match_candidate_beats(DIR_FWD, min_start, pos + 1, match_priority,
-                best_ms, best_me, best_priority);
-
-#ifdef DEBUG_PRIORITY
-            fprintf(stderr, "Consume: min_start=%lld, pos+1=%lld, match_prio=%llu, best_ms=%lld, best_me=%lld, best_prio=%llu, accept=%d\n",
-                (long long)min_start, (long long)(pos + 1), (unsigned long long)match_priority,
-                (long long)best_ms, (long long)best_me, (unsigned long long)best_priority, accept_match);
-#endif
-            if (accept_match) {
-                best_ms = min_start;
-                best_me = pos + 1;
-                best_priority = match_priority;
-            }
-            keep_nonmatch_threads_at_start(re, &next, min_start);
+        if (best_ms >= 0) {
+            prune_threads_for_best(&next, best_ms, best_priority, re->has_lazy);
             if (next.n == 0) {
                 *ms = best_ms;
                 *me = best_me;
@@ -612,18 +548,15 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
             }
         }
 
-        // Advance: swap lists (do NOT swap raw buffers; swap the structs)
+        // Advance: swap lists and seen tables (seen_curr preserves states for next pos)
         ReList tmp_l = curr;
         curr = next;
         next = tmp_l;
         unsigned char* tmpb = seen_curr;
         seen_curr = seen_next;
         seen_next = tmpb;
-        seen_clear_bytes(seen_curr, need_seen);
-        // advance and carry previous char
         prev_c = curr_c;
-        have_prev = (pos < win_hi);
-        pos++;
+        have_prev = 1;
     }
 
     if (best_ms >= 0) {
