@@ -29,6 +29,7 @@
 #define THREAD_CAP 200
 
 static int g_pass, g_fail;
+static int g_quiet;
 
 // Scratch allocation helper
 typedef struct {
@@ -83,7 +84,9 @@ static void check_match(const char* name, enum FisktaErr err, i64 ms, i64 me,
             name, (long)want_start, (long)want_end, (long)ms, (long)me);
         g_fail++;
     } else {
-        printf("[PASS] %s\n", name);
+        if (!g_quiet) {
+            printf("[PASS] %s\n", name);
+        }
         g_pass++;
     }
 }
@@ -94,7 +97,9 @@ static void check_err(const char* name, enum FisktaErr err, enum FisktaErr want)
         printf("[FAIL] %s — want error %d, got %d\n", name, want, err);
         g_fail++;
     } else {
-        printf("[PASS] %s\n", name);
+        if (!g_quiet) {
+            printf("[PASS] %s\n", name);
+        }
         g_pass++;
     }
 }
@@ -346,8 +351,13 @@ static void test_empty_patterns(File* io)
         1000000, FISKTA_E_OK, 0, 0);
 }
 
-int main(void)
+int main(int argc, char** argv)
 {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
+            g_quiet = 1;
+        }
+    }
     unsigned char* sbuf = malloc(SEARCH_BUF_CAP);
     if (!sbuf) {
         fprintf(stderr, "malloc failed\n");

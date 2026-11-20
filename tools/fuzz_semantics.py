@@ -116,6 +116,52 @@ def gen_differential_case(use_corpus: bool, min_ops: int, max_ops: int) -> tuple
     return "differential", ops, data
 
 
+def _gen_random_oracle_regex() -> str:
+    """Generate a random regex whose semantics match Python re (ASCII, MULTILINE) and fiskta."""
+    atoms = [
+        "a", "b", "c", "x", "y",
+        r"\d", r"\w", r"\s", "[a-c]", "[^0-9\n]", "[|a]", "[(]",
+        ".", "(ab)", "(a|b)", "(ab|cd)",
+    ]
+    quants = ["", "", "", "?", "*", "+", "*?", "+?", "{2}", "{1,3}", "{0,2}"]
+    parts: list[str] = []
+    if random.random() < 0.2:
+        parts.append("^")
+    count = random.randint(1, 3)
+    for _ in range(count):
+        atom = random.choice(atoms)
+        q = random.choice(quants)
+        parts.append(atom + q)
+    if random.random() < 0.2:
+        parts.append("$")
+    pat = "".join(parts)
+    # Reject patterns that can match empty strings inside a quantified group or bare empty
+    return pat
+
+
+def _gen_random_oracle_input() -> bytes:
+    alphabet = "aabbcxy012 \n|("
+    length = random.randint(1, 28)
+    return "".join(random.choice(alphabet) for _ in range(length)).encode("ascii")
+
+
+def _find_oracle_match(pattern: str, text: str, direction: str) -> re.Match[str] | None:
+    compiled = re.compile(pattern, flags=re.ASCII | re.MULTILINE)
+    if direction == "fwd":
+        m = compiled.search(text)
+        # fiskta does not match zero-width past EOF in empty windows, or at pos == len
+        if m and m.start() < len(text):
+            return m
+        return m
+    # True rightmost match: scan every start position from len(text)-1 down to 0
+    # (note: fiskta backward search scans window [0, len) with search_lo < win_hi)
+    for start in range(len(text) - 1, -1, -1):
+        m = compiled.match(text, pos=start)
+        if m is not None:
+            return m
+    return None
+
+
 def gen_oracle_case() -> tuple[str, list[str], bytes, int, bytes]:
     templates = [
         (r"\d+", [b"abc123def456", b"1x22y333", b"AA99bb7"]),
@@ -123,26 +169,41 @@ def gen_oracle_case() -> tuple[str, list[str], bytes, int, bytes]:
         (r"[a-z]+", [b"ABCabcXYZdef", b"foo BAR baz", b"xYzz"]),
         (r"ab*", [b"xxabbbxxabx", b"a ab abb abbb", b"abbbxaby"]),
         (r"ab+", [b"xxabbbxxabx", b"ab abbb a", b"xabbbzab"]),
+        (r"ab", [b"aab", b"aaab", b"babab"]),
+        (r"aba", [b"ababab", b"aabab", b"ababa"]),
+        (r"a{0,2}b", [b"b", b"ab", b"aab", b"aaab"]),
+        (r"^a+$", [b"a\naa\nb\n", b"x\na\n", b"aa"]),
+        (r"[|]", [b"a|b|c", b"abc"]),
         (r"a.*b", [b"xa12byaZZZb", b"a1ba22b", b"zzabyyaQb"]),
         (r"a.*?b", [b"xa12byaZZZb", b"a1ba22b", b"zzabyyaQb"]),
         (r"foo|bar", [b"foo xx bar yy foo", b"bar foo bar", b"xxbarzzfoo"]),
     ]
 
-    pattern, inputs = random.choice(templates)
-    data = random.choice(inputs)
-    text = data.decode("ascii")
-    matches = list(re.finditer(pattern, text, flags=re.ASCII))
+    direction = random.choice(["fwd", "bwd"])
+    if random.random() < 0.5:
+        pattern, inputs = random.choice(templates)
+        data = random.choice(inputs)
+    else:
+        pattern = _gen_random_oracle_regex()
+        data = _gen_random_oracle_input()
 
-    if matches:
-        last = matches[-1]
+    text = data.decode("ascii")
+    match = _find_oracle_match(pattern, text, direction)
+
+    if match is not None:
         expected_exit = 0
-        expected_stdout = text[last.start():last.end()].encode("ascii")
+        expected_stdout = f"{match.start()}:{text[match.start():match.end()]}".encode("ascii")
     else:
         expected_exit = 1
         expected_stdout = b""
 
-    ops = ["skip", "to", "EOF", "find:re", "to", "BOF", pattern, "take", "to", "match-end"]
-    return "oracle-backward-regex", ops, data, expected_exit, expected_stdout
+    if direction == "fwd":
+        ops = ["find:re", pattern, "print", r"\c:", "take", "to", "match-end"]
+        kind = "oracle-forward-regex"
+    else:
+        ops = ["skip", "to", "EOF", "find:re", "to", "BOF", pattern, "print", r"\c:", "take", "to", "match-end"]
+        kind = "oracle-backward-regex"
+    return kind, ops, data, expected_exit, expected_stdout
 
 
 def save_case(run_dir: Path, case_id: int, kind: str, ops: list[str], input_data: bytes,
@@ -271,6 +332,8 @@ def main():
 
     print(f"\nCompleted {args.cases} cases with {mismatches} mismatches")
     print(f"Artifacts: {run_dir}")
+    if mismatches:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

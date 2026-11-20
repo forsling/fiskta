@@ -215,19 +215,19 @@ pub fn build(b: *std.Build) !void {
 
     const test_step = b.step("test", "Run test suite (CLI + location + regex VM)");
 
-    const test_loc_run = b.addSystemCommand(&.{ "sh", "-c", "zig-out/bin/test_location | grep -v '\\[PASS\\]'" });
+    const test_loc_run = b.addSystemCommand(&.{ "zig-out/bin/test_location", "--quiet" });
     test_loc_run.setCwd(b.path("."));
     test_loc_run.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
     test_loc_run.step.dependOn(test_loc_step);
     test_step.dependOn(&test_loc_run.step);
 
-    const test_re_run = b.addSystemCommand(&.{ "sh", "-c", "zig-out/bin/test_regex_vm | grep -v '\\[PASS\\]'" });
+    const test_re_run = b.addSystemCommand(&.{ "zig-out/bin/test_regex_vm", "--quiet" });
     test_re_run.setCwd(b.path("."));
     test_re_run.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);
     test_re_run.step.dependOn(test_re_step);
     test_step.dependOn(&test_re_run.step);
 
-    const test_cli_cmd = b.addSystemCommand(&.{ "sh", "-c", "python3 tools/test.py --exe zig-out/bin/fiskta | grep -v '\\[PASS\\]'" });
+    const test_cli_cmd = b.addSystemCommand(&.{ "python3", "tools/test.py", "--exe", "zig-out/bin/fiskta", "--quiet" });
     test_cli_cmd.setCwd(b.path("."));
     test_cli_cmd.setEnvironmentVariable("PATH", b.pathJoin(&.{ b.pathFromRoot(out_dir), ":", std.posix.getenv("PATH") orelse "" }));
     test_cli_cmd.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", global_cache);

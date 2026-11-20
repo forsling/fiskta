@@ -3458,6 +3458,7 @@ def main():
     ap.add_argument("--no-fixtures", action="store_true", help="Do not regenerate fixtures")
     ap.add_argument("--slow", action="store_true", help="Include slow tests (file growth, timing-sensitive)")
     ap.add_argument("--show-stderr", action="store_true", help="Show stderr output for all tests")
+    ap.add_argument("-q", "--quiet", action="store_true", help="Suppress [PASS] lines")
     args = ap.parse_args()
 
     exe = Path(args.exe).resolve()
@@ -3502,7 +3503,8 @@ def main():
                    ("alt_exit" in t["expect"] and code == t["expect"]["alt_exit"]))
 
         if ok_stdout and ok_stderr and ok_exit:
-            print(f"[PASS] {tid}")
+            if not args.quiet:
+                print(f"[PASS] {tid}")
             if args.show_stderr and err:
                 print(f"  stderr: {err.decode('utf-8', 'ignore').strip()}")
             passed += 1

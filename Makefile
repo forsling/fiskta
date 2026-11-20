@@ -109,13 +109,13 @@ test_regex_vm: tools/test_regex_vm.c $(SRCS_LIB)
 
 test: fiskta test_location test_regex_vm
 	@echo "== Location Tests =="
-	./test_location | grep -v '\[PASS\]'
+	./test_location --quiet
 	@echo ""
 	@echo "== Regex VM Tests =="
-	./test_regex_vm | grep -v '\[PASS\]'
+	./test_regex_vm --quiet
 	@echo ""
 	@echo "== CLI/Integration Tests =="
-	python3 tools/test.py --exe ./fiskta | grep -v '\[PASS\]'
+	python3 tools/test.py --exe ./fiskta --quiet
 
 fuzz: fiskta
 	python3 tools/fuzz.py --fiskta-path ./fiskta --cases 100
