@@ -104,7 +104,7 @@ enum FisktaErr resolve_location(
      *************************/
     if (loc->offset != 0) {
         if (loc->unit == FISKTA_UNIT_BYTES) {
-            apply_delta_with_clamp(&base, loc->offset, c_view, io, clamp == CLAMP_FILE ? CLAMP_FILE : clamp);
+            apply_delta_with_clamp(&base, loc->offset, c_view, io, clamp);
         } else if (loc->unit == FISKTA_UNIT_LINES) {
             enum FisktaErr e = io_step_lines(io, base, loc->offset, &base);
             if (e != FISKTA_E_OK) {

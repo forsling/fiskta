@@ -179,8 +179,11 @@ static enum FisktaErr print_literal_op(
 
 static enum FisktaErr fail_with_message_op(const FisktaOp* op)
 {
-    // Write message to stderr immediately (not staged)
+    // Write message to stderr immediately (not staged). Flush stdout first so
+    // output committed by earlier clauses appears before the message when both
+    // streams go to the same place (e.g. 2>&1 into a pipe).
     if (op->u.fail.message.len > 0) {
+        fflush(stdout);
         fwrite(op->u.fail.message.bytes, 1, (size_t)op->u.fail.message.len, stderr);
     }
     // Always fail the clause

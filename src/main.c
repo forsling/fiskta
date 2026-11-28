@@ -554,6 +554,13 @@ int main(int argc, char** argv)
         }
     }
 
+    // Buffered stdout write errors (EPIPE, ENOSPC, ...) only surface on flush.
+    // Report them instead of exiting 0 with truncated output.
+    if ((fflush(stdout) != 0 || ferror(stdout)) && ret != FISKTA_EXIT_IO) {
+        fprintf(stderr, "fiskta: write error on stdout\n");
+        ret = FISKTA_EXIT_IO;
+    }
+
     /**************
      * CLEANUP    *
      **************/

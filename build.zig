@@ -446,7 +446,6 @@ fn createBuildStep(
         }
         cmd.addArgs(&.{
             "-fomit-frame-pointer",
-            "-fno-stack-protector",
             "-fno-unwind-tables",
             "-fno-asynchronous-unwind-tables",
         });

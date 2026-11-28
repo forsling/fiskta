@@ -1010,7 +1010,11 @@ static int run_loop(const FisktaProgram* prog, File* io,
             lo, hi, config);
 
         loop_commit(&loop_state, hi, iteration, config->ignore_loop_failures);
-        fflush(stdout);
+        if (!config->output_callback && fflush(stdout) != 0) {
+            error_set(FISKTA_E_IO, -1, "write error on stdout");
+            loop_state.exit_code = FISKTA_EXIT_IO;
+            break;
+        }
 
         if (!loop_state.enabled || loop_state.exit_code) {
             break;

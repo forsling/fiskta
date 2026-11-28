@@ -38,7 +38,7 @@ CFLAGS_COMMON := -std=c11 -Wall -Werror -Wextra -Wconversion -Wshadow \
 CFLAGS_OPT   := $(CFLAGS_COMMON) -O3
 CFLAGS_DEBUG := $(CFLAGS_COMMON) -O0 -g -DDEBUG
 CFLAGS_REL   := $(CFLAGS_COMMON) -O3 -ffunction-sections -fdata-sections \
-                -fomit-frame-pointer -fno-stack-protector \
+                -fomit-frame-pointer \
                 -fno-unwind-tables -fno-asynchronous-unwind-tables
 
 # Detect OS for platform-specific flags
