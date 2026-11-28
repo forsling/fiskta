@@ -193,6 +193,9 @@ END_SECTION_B
 
     # 25) ops file for CLI tests
     write(FIX / "commands_take_plus_2b.txt", b"take +2b\n")
+    # Exactly at the 16383-byte ops file limit, and one byte over it
+    write(FIX / "commands_at_limit.txt", b"take +2b" + b" " * (16383 - 8))
+    write(FIX / "commands_over_limit.txt", b"take +2b" + b" " * (16384 - 8))
 
     # 26) binary-patterns.bin - File with various binary patterns for find:bin tests
     bin_patterns = bytearray()
@@ -2842,6 +2845,30 @@ def tests():
              extra_args=["--ops", "take +2b"],
              expect=dict(stdout="", stderr_contains="cannot be combined with positional operations", exit=USAGE_EXIT)),
 
+        dict(id="cli-014-ops-unterminated-quote",
+             tokens=[], input_file="overlap.txt",
+             extra_args=["--ops", 'find "abc'],
+             expect=dict(stdout="", stderr_contains="unterminated quote", exit=PARSE_EXIT)),
+
+        dict(id="cli-015-ops-file-at-size-limit",
+             tokens=[], input_file="overlap.txt",
+             extra_args=["-f", str(FIX / "commands_at_limit.txt")],
+             expect=dict(stdout="ab", exit=0)),
+
+        dict(id="cli-016-ops-file-over-size-limit",
+             tokens=[], input_file="overlap.txt",
+             extra_args=["-f", str(FIX / "commands_over_limit.txt")],
+             expect=dict(stdout="", stderr_contains="too long", exit=CAPACITY_EXIT)),
+
+        dict(id="cli-017-ops-string-too-many-tokens",
+             tokens=[], input_file="overlap.txt",
+             extra_args=["--ops", " ".join(["print X"] * 513)],
+             expect=dict(stdout="", stderr_contains="too many operation tokens", exit=CAPACITY_EXIT)),
+
+        dict(id="cli-018-continue-huge-bare-number-not-interval",
+             tokens=["99999999999999999999", "take", "+1b"], input_file=None, stdin=b"abc",
+             extra_args=["-c"],
+             expect=dict(stdout="", exit=PARSE_EXIT)),
 
         dict(id="loop-001-basic",
              tokens=["take","+2b"], input_file="overlap.txt",

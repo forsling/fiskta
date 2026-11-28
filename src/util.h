@@ -55,5 +55,10 @@ void convert_tokens_to_strings(char** tokens, i32 token_count, FisktaString* out
 //
 // Caller provides scratch buffer. Returned Strings point into that buffer.
 //
-// Returns: Number of tokens parsed, or -1 if buffer capacity exceeded
+// Returns: Number of tokens parsed (>= 0), or a negative TOKENIZE_ERR_* code.
+enum {
+    TOKENIZE_ERR_TOO_LONG = -1, // scratch buffer capacity exceeded
+    TOKENIZE_ERR_UNTERMINATED_QUOTE = -2, // opening ' or " without a closing one
+    TOKENIZE_ERR_TOO_MANY_TOKENS = -3 // more than max_tokens tokens
+};
 i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* scratch_buf, size_t scratch_cap);

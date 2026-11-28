@@ -42,12 +42,18 @@ enum FisktaErr io_open(File* io, const char* path,
         _setmode(_fileno(stdin), _O_BINARY);
 #endif
 
-        // Copy stdin to temp file in chunks
-        unsigned char buf[FISKTA_STDIN_SPOOL];
-        // size will be determined with ftello after writing
+        // Copy stdin to temp file in chunks. The arena-backed search buffer is
+        // not in use yet, so borrow it instead of putting a large buffer on
+        // the stack (embedders may run us on small thread stacks).
+        unsigned char* buf = search_buf;
+        size_t buf_cap = search_buf_cap < FISKTA_STDIN_SPOOL ? search_buf_cap : FISKTA_STDIN_SPOOL;
+        if (!buf || buf_cap == 0) {
+            fclose(io->disk.f);
+            return FISKTA_E_IO;
+        }
 
         while (1) {
-            size_t n = fread(buf, 1, sizeof(buf), stdin);
+            size_t n = fread(buf, 1, buf_cap, stdin);
             if (n == 0) {
                 if (ferror(stdin)) {
                     fclose(io->disk.f);

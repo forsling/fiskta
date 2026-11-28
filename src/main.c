@@ -186,15 +186,15 @@ static bool parse_cli_args(int argc, char** argv,
                 bool ok = false;
                 if (val && *val) {
                     const unsigned char* p = (const unsigned char*)val;
-                    int base = 0;
+                    bool all_zero = true;
                     while (*p >= '0' && *p <= '9') {
-                        base = base * 10 + (int)(*p - '0');
+                        all_zero = all_zero && *p == '0';
                         p++;
                     }
                     if (p != (const unsigned char*)val) {
                         const char* suf = (const char*)p;
                         if (*suf == '\0') {
-                            ok = (base == 0);
+                            ok = all_zero;
                         } else if (strcmp(suf, "ms") == 0 || strcmp(suf, "s") == 0 || strcmp(suf, "m") == 0 || strcmp(suf, "h") == 0) {
                             ok = true;
                         }
@@ -348,6 +348,26 @@ static int parse_until_idle_option(const char* value, i32* out)
     return parse_time_option(value, "--until-idle", out);
 }
 
+// Report a tokenize_ops_string() failure (n < 0) or empty result (n == 0).
+// Returns the exit code to use.
+static int report_tokenize_result(i32 n, const char* what)
+{
+    switch (n) {
+    case TOKENIZE_ERR_UNTERMINATED_QUOTE:
+        fprintf(stderr, "fiskta: unterminated quote in %s\n", what);
+        return FISKTA_EXIT_PARSE;
+    case TOKENIZE_ERR_TOO_MANY_TOKENS:
+        fprintf(stderr, "fiskta: too many operation tokens (max %d)\n", MAX_TOKENS);
+        return FISKTA_EXIT_CAPACITY;
+    case TOKENIZE_ERR_TOO_LONG:
+        fprintf(stderr, "fiskta: operations string too long (max %d bytes)\n", MAX_NEEDLE_BYTES - 1);
+        return FISKTA_EXIT_CAPACITY;
+    default:
+        fprintf(stderr, "fiskta: empty %s\n", what);
+        return FISKTA_EXIT_USAGE;
+    }
+}
+
 // Load operations from CLI options (--ops string, --ops-file, or positional args)
 // Returns exit code on error, 0 on success
 static int load_ops_from_cli_options(const char* ops_arg, const char* ops_file, int ops_index, int argc, char** argv,
@@ -372,32 +392,33 @@ static int load_ops_from_cli_options(const char* ops_arg, const char* ops_file, 
         }
 
         size_t total = fread(file_content_buf, 1, MAX_NEEDLE_BYTES - 1, cf);
+        // A full read does not set EOF; probe one more byte to tell "exactly
+        // at the limit" apart from "too long".
+        bool too_long = (total == MAX_NEEDLE_BYTES - 1) && fgetc(cf) != EOF;
         if (ferror(cf)) {
             fclose(cf);
             fprintf(stderr, "fiskta: error reading ops file %s\n", ops_file);
             return FISKTA_EXIT_IO;
         }
-        if (!feof(cf)) {
-            fclose(cf);
-            fprintf(stderr, "fiskta: operations file too long (max %d bytes)\n", MAX_NEEDLE_BYTES);
+        fclose(cf);
+        if (too_long) {
+            fprintf(stderr, "fiskta: operations file too long (max %d bytes)\n", MAX_NEEDLE_BYTES - 1);
             return FISKTA_EXIT_CAPACITY;
         }
-        fclose(cf);
 
         file_content_buf[total] = '\0';
         if (total == 0) {
             fprintf(stderr, "fiskta: empty ops file\n");
             return FISKTA_EXIT_USAGE;
         }
+        if (memchr(file_content_buf, '\0', total)) {
+            fprintf(stderr, "fiskta: ops file %s contains a NUL byte\n", ops_file);
+            return FISKTA_EXIT_PARSE;
+        }
 
         i32 n = tokenize_ops_string(file_content_buf, tokens_view, MAX_TOKENS, tokenize_scratch, MAX_NEEDLE_BYTES);
-        if (n == -1) {
-            fprintf(stderr, "fiskta: operations string too long (max %d bytes)\n", MAX_NEEDLE_BYTES);
-            return FISKTA_EXIT_CAPACITY;
-        }
         if (n <= 0) {
-            fprintf(stderr, "fiskta: empty ops string\n");
-            return FISKTA_EXIT_USAGE;
+            return report_tokenize_result(n, "ops string");
         }
 
         out->tokens = tokens_view;
@@ -412,13 +433,8 @@ static int load_ops_from_cli_options(const char* ops_arg, const char* ops_file, 
         }
 
         i32 n = tokenize_ops_string(ops_arg, tokens_view, MAX_TOKENS, tokenize_scratch, MAX_NEEDLE_BYTES);
-        if (n == -1) {
-            fprintf(stderr, "fiskta: operations string too long (max %d bytes)\n", MAX_NEEDLE_BYTES);
-            return FISKTA_EXIT_CAPACITY;
-        }
         if (n <= 0) {
-            fprintf(stderr, "fiskta: empty ops string\n");
-            return FISKTA_EXIT_USAGE;
+            return report_tokenize_result(n, "ops string");
         }
 
         out->tokens = tokens_view;
@@ -438,13 +454,8 @@ static int load_ops_from_cli_options(const char* ops_arg, const char* ops_file, 
         if (token_count == 1 && strchr(tokens[0], ' ')) {
             // Single token with spaces - use optimized tokenizer
             i32 n = tokenize_ops_string(tokens[0], tokens_view, MAX_TOKENS, tokenize_scratch, MAX_NEEDLE_BYTES);
-            if (n == -1) {
-                fprintf(stderr, "fiskta: operations string too long (max %d bytes)\n", MAX_NEEDLE_BYTES);
-                return FISKTA_EXIT_CAPACITY;
-            }
             if (n <= 0) {
-                fprintf(stderr, "fiskta: empty operations string\n");
-                return FISKTA_EXIT_USAGE;
+                return report_tokenize_result(n, "operations string");
             }
             out->tokens = tokens_view;
             out->token_count = n;
@@ -490,7 +501,7 @@ int main(int argc, char** argv)
     FisktaString tokens_view[MAX_TOKENS];
     char file_content_buf[MAX_NEEDLE_BYTES];
     char tokenize_scratch[MAX_NEEDLE_BYTES];
-    Operations ops;
+    Operations ops = { 0 };
     int ops_result = load_ops_from_cli_options(ops_arg, ops_file, ops_index, argc, argv,
         tokens_view, file_content_buf, tokenize_scratch, &ops);
     if (ops_result != FISKTA_EXIT_OK) {

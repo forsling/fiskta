@@ -594,7 +594,7 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
             }
             if (c == '\'' || c == '"') {
                 if (boff >= scratch_cap - 1) {
-                    return -1;
+                    return TOKENIZE_ERR_TOO_LONG;
                 }
                 token_start = (size_t)boff;
                 st = (c == '\'') ? S_SQ : S_DQ;
@@ -603,7 +603,7 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
             }
             // Start token
             if (boff >= scratch_cap - 1) {
-                return -1;
+                return TOKENIZE_ERR_TOO_LONG;
             }
             token_start = (size_t)boff;
             st = S_TOKEN;
@@ -631,7 +631,7 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
             }
             // Regular character
             if (boff >= scratch_cap - 1) {
-                return -1;
+                return TOKENIZE_ERR_TOO_LONG;
             }
             scratch_buf[boff++] = (char)c;
             p++;
@@ -644,7 +644,7 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
                 continue;
             }
             if (boff >= scratch_cap - 1) {
-                return -1;
+                return TOKENIZE_ERR_TOO_LONG;
             }
             scratch_buf[boff++] = (char)c;
             p++;
@@ -660,7 +660,7 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
                 unsigned char esc = (unsigned char)p[1];
                 if (esc == '"' || esc == '\\') {
                     if (boff >= scratch_cap - 1) {
-                        return -1;
+                        return TOKENIZE_ERR_TOO_LONG;
                     }
                     scratch_buf[boff++] = (char)esc;
                     p += 2;
@@ -668,7 +668,7 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
                 }
             }
             if (boff >= scratch_cap - 1) {
-                return -1;
+                return TOKENIZE_ERR_TOO_LONG;
             }
             scratch_buf[boff++] = (char)c;
             p++;
@@ -676,15 +676,15 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
         }
     }
 
-    // Reject unterminated quotes
-    if (st == S_SQ || st == S_DQ) {
-        return -1;
+    // Reject unterminated quotes (only meaningful if we consumed all input)
+    if ((st == S_SQ || st == S_DQ) && *p == '\0') {
+        return TOKENIZE_ERR_UNTERMINATED_QUOTE;
     }
 
     // Handle final token
     if (st == S_TOKEN) {
         if (ntok >= max_tokens) {
-            return -1;
+            return TOKENIZE_ERR_TOO_MANY_TOKENS;
         }
         out[ntok].bytes = scratch_buf + token_start;
         out[ntok].len = (size_t)boff - token_start;
@@ -696,7 +696,7 @@ i32 tokenize_ops_string(const char* s, FisktaString* out, i32 max_tokens, char* 
         while (*p) {
             unsigned char c = (unsigned char)*p;
             if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
-                return -1; // More tokens remain; signal capacity error
+                return TOKENIZE_ERR_TOO_MANY_TOKENS; // More tokens remain
             }
             p++;
         }

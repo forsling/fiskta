@@ -160,6 +160,25 @@ static i32 parse_time_ms(const char* str)
     return -1; // Invalid suffix
 }
 
+// Mirror of main.c's tokenize error reporting (exit codes must match the CLI).
+static int report_tokenize_result(i32 n)
+{
+    switch (n) {
+    case TOKENIZE_ERR_UNTERMINATED_QUOTE:
+        fprintf(stderr, "fiskta_library_wrapper: unterminated quote\n");
+        return FISKTA_EXIT_PARSE;
+    case TOKENIZE_ERR_TOO_MANY_TOKENS:
+        fprintf(stderr, "fiskta_library_wrapper: too many operation tokens\n");
+        return FISKTA_EXIT_CAPACITY;
+    case TOKENIZE_ERR_TOO_LONG:
+        fprintf(stderr, "fiskta_library_wrapper: operations string too long\n");
+        return FISKTA_EXIT_CAPACITY;
+    default:
+        fprintf(stderr, "fiskta_library_wrapper: empty ops string\n");
+        return 7;
+    }
+}
+
 int main(int argc, char** argv)
 {
     const char* input_path = NULL;
@@ -356,13 +375,8 @@ int main(int argc, char** argv)
         }
 
         i32 n = tokenize_ops_string(ops_string, tokens, 1024, tokenize_scratch, sizeof(tokenize_scratch));
-        if (n == -1) {
-            fprintf(stderr, "fiskta_library_wrapper: operations string too long (max %d bytes)\n", 16384);
-            return FISKTA_EXIT_CAPACITY;
-        }
         if (n <= 0) {
-            fprintf(stderr, "fiskta_library_wrapper: empty ops string\n");
-            return 7;
+            return report_tokenize_result(n);
         }
 
         token_count = n;
@@ -380,32 +394,31 @@ int main(int argc, char** argv)
         }
 
         size_t total = fread(file_content_buf, 1, sizeof(file_content_buf) - 1, cf);
+        bool too_long = (total == sizeof(file_content_buf) - 1) && fgetc(cf) != EOF;
         if (ferror(cf)) {
             fclose(cf);
             fprintf(stderr, "fiskta_library_wrapper: error reading ops file %s\n", ops_file);
             return FISKTA_EXIT_IO;
         }
-        if (!feof(cf)) {
-            fclose(cf);
-            fprintf(stderr, "fiskta_library_wrapper: operations file too long (max %d bytes)\n", 16384);
+        fclose(cf);
+        if (too_long) {
+            fprintf(stderr, "fiskta_library_wrapper: operations file too long (max %zu bytes)\n", sizeof(file_content_buf) - 1);
             return FISKTA_EXIT_CAPACITY;
         }
-        fclose(cf);
 
         file_content_buf[total] = '\0';
         if (total == 0) {
             fprintf(stderr, "fiskta_library_wrapper: empty ops file\n");
             return 7;
         }
+        if (memchr(file_content_buf, '\0', total)) {
+            fprintf(stderr, "fiskta_library_wrapper: ops file contains a NUL byte\n");
+            return FISKTA_EXIT_PARSE;
+        }
 
         i32 n = tokenize_ops_string(file_content_buf, tokens, 1024, tokenize_scratch, sizeof(tokenize_scratch));
-        if (n == -1) {
-            fprintf(stderr, "fiskta_library_wrapper: operations string too long (max %d bytes)\n", 16384);
-            return FISKTA_EXIT_CAPACITY;
-        }
         if (n <= 0) {
-            fprintf(stderr, "fiskta_library_wrapper: empty ops string\n");
-            return 7;
+            return report_tokenize_result(n);
         }
 
         token_count = n;
