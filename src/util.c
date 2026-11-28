@@ -293,7 +293,12 @@ FisktaString parse_string_to_bytes(FisktaString str, char* str_pool, size_t* str
                 continue;
             }
             if (esc == 'c' || esc == 'C') {
-                // Cursor marks don't add bytes to output, just track positions
+                // Cursor marks don't add bytes to output, just track positions.
+                // They only have meaning where the caller collects them
+                // (print/echo); elsewhere they are rejected, not dropped.
+                if (!cursor_marks_out || !cursor_offsets_out) {
+                    goto parse_err;
+                }
                 i++;
                 continue;
             }
@@ -357,10 +362,8 @@ FisktaString parse_string_to_bytes(FisktaString str, char* str_pool, size_t* str
             }
             if (esc == 'c' || esc == 'C') {
                 // Track offset where cursor should be inserted
-                if (cursor_marks_out && cursor_offsets_out) {
-                    cursor_offsets_out[*cursor_marks_out] = (i32)dst_pos;
-                    (*cursor_marks_out)++;
-                }
+                cursor_offsets_out[*cursor_marks_out] = (i32)dst_pos;
+                (*cursor_marks_out)++;
                 i++;
                 continue;
             }

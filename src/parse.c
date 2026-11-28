@@ -13,6 +13,12 @@
 #define TOK_BYTES(tokens, idx) ((tokens)[idx].bytes)
 #define TOK_FIRST(tokens, idx) string_first((tokens)[idx])
 
+// Expands to the (int precision, const char*) argument pair for a "%.*s"
+// conversion. Clamps the precision so a huge length never becomes a negative
+// int (which printf treats as "no precision" and reads to a NUL).
+#define FSTR_MAX_SHOWN 256
+#define FSTR_ARG(s) (int)((s).len > FSTR_MAX_SHOWN ? FSTR_MAX_SHOWN : (s).len), (s).bytes
+
 // Maximum pattern/needle length (16 KiB)
 //
 // This limit serves multiple purposes:
@@ -128,25 +134,60 @@ static bool compute_print_stats(FisktaString token, size_t* out_len, i32* out_se
     return true;
 }
 
+static inline bool is_ascii_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static inline bool is_unit_char(char c)
+{
+    return c == 'b' || c == 'l' || c == 'c';
+}
+
 // Find inline offset start in location token
 //
 // Grammar for inline offsets:
-//   <BASE>([+-]<NUMBER><UNIT>)?
+//   <BASE>[+-]<DIGITS><UNIT>
 // where BASE = cursor|BOF|EOF|match-start|match-end|line-start|line-end|LABEL
+// and UNIT = b|l|c.
 //
-// We only consider '+' or '-' to start an offset if:
-// 1. It's not the first char (so "BOF-10b" works but "-10b" alone isn't a location)
-// 2. It's immediately followed by a digit (so we don't split on hyphens inside
-//    label names like "FOO-BAR" or "END-OF-SECTION")
+// The offset suffix is anchored at the end of the token, so hyphens and digits
+// inside label names ("STAGE-1", "END-OF-SECTION") never start an offset. The
+// sign must not be the first char, so "-10b" alone is not a location.
 //
 // This must stay in sync with parse_offset().
 //
 // Returns pointer to '+' or '-' that begins offset suffix, or NULL if none.
 static const char* find_inline_offset_start(FisktaString s)
 {
-    // Skip the first char to avoid treating a leading sign as part of the base token
-    for (size_t i = 1; i < s.len; ++i) {
-        if ((s.bytes[i] == '+' || s.bytes[i] == '-') && i + 1 < s.len && isdigit(s.bytes[i + 1])) {
+    if (s.len < 4) { // base(1) + sign(1) + digit(1) + unit(1)
+        return NULL;
+    }
+    size_t end = s.len - 1;
+    if (!is_unit_char(s.bytes[end])) {
+        return NULL;
+    }
+    size_t j = end;
+    while (j > 0 && is_ascii_digit(s.bytes[j - 1])) {
+        j--;
+    }
+    if (j == end || j < 2) { // no digits, or no room for base + sign
+        return NULL;
+    }
+    char sign = s.bytes[j - 1];
+    if (sign != '+' && sign != '-') {
+        return NULL;
+    }
+    return s.bytes + (j - 1);
+}
+
+// Loose detection used only for diagnostics: a '+'/'-' after the first char
+// that is followed by a digit. Lets us report "invalid offset" for tokens such
+// as "BOF+10" (missing unit) instead of "unknown location".
+static const char* find_malformed_offset_start(FisktaString s)
+{
+    for (size_t i = 1; i + 1 < s.len; ++i) {
+        if ((s.bytes[i] == '+' || s.bytes[i] == '-') && is_ascii_digit(s.bytes[i + 1])) {
             return s.bytes + i;
         }
     }
@@ -762,7 +803,7 @@ enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, cons
                     idx++;
                 }
             } else {
-                error_set(FISKTA_E_PARSE, idx, "unknown operation '%.*s'", cmd_tok.len, cmd_tok.bytes);
+                error_set(FISKTA_E_PARSE, idx, "unknown operation '%.*s'", FSTR_ARG(cmd_tok));
                 return FISKTA_E_PARSE;
             }
         }
@@ -930,7 +971,7 @@ enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const ch
         if (last_clause->link != FISKTA_LINK_NONE) {
             if (token_count > 0) {
                 const FisktaString tail_tok = tokens[token_count - 1];
-                error_set(FISKTA_E_PARSE, token_count - 1, "dangling '%.*s' without following clause", tail_tok.len, tail_tok.bytes);
+                error_set(FISKTA_E_PARSE, token_count - 1, "dangling '%.*s' without following clause", FSTR_ARG(tail_tok));
             } else {
                 error_set(FISKTA_E_PARSE, -1, "dangling clause link without target");
             }
@@ -1109,7 +1150,7 @@ static enum FisktaErr parse_skip_args(const FisktaString* tokens, i32* idx, i32 
         i32 offset_idx = *idx;
         enum FisktaErr err = parse_offset(tokens[*idx], &out->u.by_offset.offset, &out->u.by_offset.unit);
         if (err != FISKTA_E_OK) {
-            error_set(FISKTA_E_PARSE, offset_idx, "invalid offset '%.*s' for 'skip'", tokens[offset_idx].len, tokens[offset_idx].bytes);
+            error_set(FISKTA_E_PARSE, offset_idx, "invalid offset '%.*s' for 'skip'", FSTR_ARG(tokens[offset_idx]));
             return err;
         }
         (*idx)++;
@@ -1222,7 +1263,7 @@ static enum FisktaErr parse_take_args(const FisktaString* tokens, i32* idx, i32 
         enum FisktaErr err = parse_offset(tokens[*idx], &out->u.len.offset, &out->u.len.unit);
         if (err != FISKTA_E_OK) {
             const char* ctx = is_keyword(next_tok, &kw_len) ? "take len" : "take";
-            error_set(FISKTA_E_PARSE, *idx, "invalid offset '%.*s' for '%s'", tokens[*idx].len, tokens[*idx].bytes, ctx);
+            error_set(FISKTA_E_PARSE, *idx, "invalid offset '%.*s' for '%s'", FSTR_ARG(tokens[*idx]), ctx);
             return err;
         }
         (*idx)++;
@@ -1263,7 +1304,7 @@ static enum FisktaErr parse_print_args(const FisktaString* tokens, i32* idx, i32
     i32 cmd_idx, const FisktaString cmd_tok, TmpPrintArgs* out)
 {
     if (*idx >= token_count) {
-        error_set(FISKTA_E_PARSE, cmd_idx, "missing string for '%.*s'", cmd_tok.len, cmd_tok.bytes);
+        error_set(FISKTA_E_PARSE, cmd_idx, "missing string for '%.*s'", FSTR_ARG(cmd_tok));
         return FISKTA_E_PARSE;
     }
 
@@ -1309,7 +1350,7 @@ static enum FisktaErr parse_clear_args(const FisktaString* tokens, i32* idx, i32
     } else if (is_label_name_valid(target_tok)) {
         return FISKTA_E_OK;
     } else {
-        error_set(FISKTA_E_PARSE, *idx - 1, "invalid clear target '%.*s' (expected 'view' or label name)", target_tok.len, target_tok.bytes);
+        error_set(FISKTA_E_PARSE, *idx - 1, "invalid clear target '%.*s' (expected 'view' or label name)", FSTR_ARG(target_tok));
         return FISKTA_E_PARSE;
     }
 }
@@ -1376,9 +1417,38 @@ static enum FisktaErr parse_op_dry_run(const FisktaString* tokens, i32* idx, i32
         return parse_print_args(tokens, idx, token_count, cmd_idx, cmd_tok, &args.print);
 
     } else {
-        error_set(FISKTA_E_PARSE, cmd_idx, "unknown operation '%.*s'", cmd_tok.len, cmd_tok.bytes);
+        error_set(FISKTA_E_PARSE, cmd_idx, "unknown operation '%.*s'", FSTR_ARG(cmd_tok));
         return FISKTA_E_PARSE;
     }
+}
+
+// Materialize a literal string token (escape processing) for ops that do not
+// support cursor marks. Reports a positioned error on failure.
+static FisktaString materialize_plain_string(FisktaString tok, i32 tok_idx, const char* ctx,
+    char* str_pool, size_t* str_pool_off, size_t str_pool_cap, enum FisktaErr* err)
+{
+    *err = FISKTA_E_OK;
+    FisktaString out = parse_string_to_bytes(tok, str_pool, str_pool_off, str_pool_cap, err, NULL, NULL);
+    if (*err == FISKTA_E_PARSE) {
+        bool has_cursor_mark = false;
+        for (size_t i = 0; i + 1 < tok.len; ++i) {
+            if (tok.bytes[i] == '\\') {
+                if (tok.bytes[i + 1] == 'c' || tok.bytes[i + 1] == 'C') {
+                    has_cursor_mark = true;
+                    break;
+                }
+                i++; // skip escaped char
+            }
+        }
+        if (has_cursor_mark) {
+            error_set(FISKTA_E_PARSE, tok_idx, "cursor mark '\\c' is only valid in print/echo, not in '%s' string '%.*s'", ctx, FSTR_ARG(tok));
+        } else {
+            error_set(FISKTA_E_PARSE, tok_idx, "invalid '\\x' escape in '%s' string '%.*s' (expected two hex digits)", ctx, FSTR_ARG(tok));
+        }
+    } else if (*err == FISKTA_E_CAPACITY) {
+        error_set(FISKTA_E_CAPACITY, tok_idx, "string pool exhausted");
+    }
+    return out;
 }
 
 static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_count, FisktaOp* op, FisktaProgram* prg, LabelTable* labels,
@@ -1428,8 +1498,7 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
             return FISKTA_E_BAD_NEEDLE;
         }
 
-        err = FISKTA_E_OK;
-        op->u.find.needle = parse_string_to_bytes(args.pattern_tok, str_pool, str_pool_off, str_pool_cap, &err, NULL, NULL);
+        op->u.find.needle = materialize_plain_string(args.pattern_tok, args.pattern_idx, "find", str_pool, str_pool_off, str_pool_cap, &err);
         if (err != FISKTA_E_OK) {
             return err;
         }
@@ -1614,8 +1683,7 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
                 return FISKTA_E_BAD_NEEDLE;
             }
 
-            err = FISKTA_E_OK;
-            op->u.take_until.needle = parse_string_to_bytes(args.u.until.pattern_tok, str_pool, str_pool_off, str_pool_cap, &err, NULL, NULL);
+            op->u.take_until.needle = materialize_plain_string(args.u.until.pattern_tok, args.u.until.pattern_idx, "until", str_pool, str_pool_off, str_pool_cap, &err);
             if (err != FISKTA_E_OK) {
                 return err;
             }
@@ -1764,17 +1832,45 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
         }
 
         // Materialize
-        err = FISKTA_E_OK;
-        op->u.fail.message = parse_string_to_bytes(args.str_tok, str_pool, str_pool_off, str_pool_cap, &err, NULL, NULL);
+        op->u.fail.message = materialize_plain_string(args.str_tok, args.str_idx, "fail", str_pool, str_pool_off, str_pool_cap, &err);
         if (err != FISKTA_E_OK) {
             return err;
         }
 
     } else {
-        error_set(FISKTA_E_PARSE, cmd_idx, "unknown operation '%.*s'", cmd_tok.len, cmd_tok.bytes);
+        error_set(FISKTA_E_PARSE, cmd_idx, "unknown operation '%.*s'", FSTR_ARG(cmd_tok));
         return FISKTA_E_PARSE;
     }
 
+    return FISKTA_E_OK;
+}
+
+// Split a location token into its base and optional inline offset suffix
+// ("BOF+10b" -> "BOF", +10, bytes). Without a suffix, the offset is 0 bytes.
+static enum FisktaErr split_inline_offset(FisktaString token_tok, i32 tok_idx, FisktaString* base_tok, i64* offset, FisktaUnit* unit)
+{
+    const char* offset_start = find_inline_offset_start(token_tok);
+    if (!offset_start) {
+        const char* bad = find_malformed_offset_start(token_tok);
+        if (bad && !is_label_name_valid(token_tok)) {
+            FisktaString bad_str = { bad, token_tok.len - (size_t)(bad - token_tok.bytes) };
+            error_set(FISKTA_E_PARSE, tok_idx, "invalid offset '%.*s' in location '%.*s'", FSTR_ARG(bad_str), FSTR_ARG(token_tok));
+            return FISKTA_E_PARSE;
+        }
+        *base_tok = token_tok;
+        *offset = 0;
+        *unit = FISKTA_UNIT_BYTES;
+        return FISKTA_E_OK;
+    }
+
+    FisktaString offset_str = { offset_start, token_tok.len - (size_t)(offset_start - token_tok.bytes) };
+    enum FisktaErr err = parse_offset(offset_str, offset, unit);
+    if (err != FISKTA_E_OK) {
+        error_set(FISKTA_E_PARSE, tok_idx, "invalid offset '%.*s' in location '%.*s'", FSTR_ARG(offset_str), FSTR_ARG(token_tok));
+        return err;
+    }
+    base_tok->bytes = token_tok.bytes;
+    base_tok->len = (size_t)(offset_start - token_tok.bytes);
     return FISKTA_E_OK;
 }
 
@@ -1792,37 +1888,10 @@ static enum FisktaErr parse_loc_expr(const FisktaString* tokens, i32* idx, i32 t
     FisktaString token_tok = tokens[*idx];
     (*idx)++;
 
-    const char* offset_start = find_inline_offset_start(token_tok);
     FisktaString base_tok;
-    if (offset_start) {
-        // Parse base part
-        size_t base_len = (size_t)(offset_start - token_tok.bytes);
-        if (base_len == 0) {
-            error_set(FISKTA_E_PARSE, loc_idx, "location '%.*s' missing base before offset", token_tok.len, token_tok.bytes);
-            return FISKTA_E_PARSE;
-        }
-        if (base_len > INT32_MAX) {
-            error_set(FISKTA_E_PARSE, loc_idx, "location '%.*s' base is too long", token_tok.len, token_tok.bytes);
-            return FISKTA_E_PARSE;
-        }
-
-        // Parse offset part
-        size_t offset_len = token_tok.len - base_len;
-        FisktaString offset_str = { offset_start, offset_len };
-        enum FisktaErr err = parse_offset(offset_str, &loc->offset, &loc->unit);
-        if (err != FISKTA_E_OK) {
-            error_set(FISKTA_E_PARSE, loc_idx, "invalid offset '%.*s' in location '%.*s'", (int)offset_str.len, offset_str.bytes, (int)token_tok.len, token_tok.bytes);
-            return err;
-        }
-
-        // Reuse the original token buffer for the base substring
-        base_tok.bytes = token_tok.bytes;
-        base_tok.len = base_len;
-    } else {
-        // No offset - use original token
-        base_tok = token_tok;
-        loc->offset = 0;
-        loc->unit = FISKTA_UNIT_BYTES; // default unit
+    enum FisktaErr split_err = split_inline_offset(token_tok, loc_idx, &base_tok, &loc->offset, &loc->unit);
+    if (split_err != FISKTA_E_OK) {
+        return split_err;
     }
 
     // Parse base location
@@ -1853,7 +1922,7 @@ static enum FisktaErr parse_loc_expr(const FisktaString* tokens, i32* idx, i32 t
         error_set(FISKTA_E_LABEL_FMT, loc_idx, "label too long (max %d chars)", FISKTA_MAX_LABEL_LEN);
         return FISKTA_E_LABEL_FMT;
     } else {
-        error_set(FISKTA_E_PARSE, loc_idx, "unknown location '%.*s'", token_tok.len, token_tok.bytes);
+        error_set(FISKTA_E_PARSE, loc_idx, "unknown location '%.*s'", FSTR_ARG(token_tok));
         return FISKTA_E_PARSE;
     }
 
@@ -1883,37 +1952,10 @@ static enum FisktaErr parse_at_expr(const FisktaString* tokens, i32* idx, i32 to
     FisktaString token_tok = tokens[*idx];
     (*idx)++;
 
-    const char* offset_start = find_inline_offset_start(token_tok);
     FisktaString base_tok;
-    if (offset_start) {
-        // Parse base part
-        size_t base_len = (size_t)(offset_start - token_tok.bytes);
-        if (base_len == 0) {
-            error_set(FISKTA_E_PARSE, at_idx, "location '%.*s' missing base before offset", token_tok.len, token_tok.bytes);
-            return FISKTA_E_PARSE;
-        }
-        if (base_len > INT32_MAX) {
-            error_set(FISKTA_E_PARSE, at_idx, "location '%.*s' base is too long", token_tok.len, token_tok.bytes);
-            return FISKTA_E_PARSE;
-        }
-
-        // Parse offset part
-        size_t offset_len = token_tok.len - base_len;
-        FisktaString offset_str = { offset_start, offset_len };
-        enum FisktaErr err = parse_offset(offset_str, &at->offset, &at->unit);
-        if (err != FISKTA_E_OK) {
-            error_set(FISKTA_E_PARSE, at_idx, "invalid offset '%.*s' in location '%.*s'", (int)offset_str.len, offset_str.bytes, (int)token_tok.len, token_tok.bytes);
-            return err;
-        }
-
-        // Reuse the original token buffer for the base substring
-        base_tok.bytes = token_tok.bytes;
-        base_tok.len = base_len;
-    } else {
-        // No offset - use original token
-        base_tok = token_tok;
-        at->offset = 0;
-        at->unit = FISKTA_UNIT_BYTES; // default unit
+    enum FisktaErr split_err = split_inline_offset(token_tok, at_idx, &base_tok, &at->offset, &at->unit);
+    if (split_err != FISKTA_E_OK) {
+        return split_err;
     }
 
     // Parse base location
@@ -1926,7 +1968,7 @@ static enum FisktaErr parse_at_expr(const FisktaString* tokens, i32* idx, i32 to
     } else if (is_keyword(base_tok, &kw_line_end)) {
         at->base = FISKTA_LOC_LINE_END;
     } else {
-        error_set(FISKTA_E_PARSE, at_idx, "unknown 'at' location '%.*s'", token_tok.len, token_tok.bytes);
+        error_set(FISKTA_E_PARSE, at_idx, "unknown 'at' location '%.*s'", FSTR_ARG(token_tok));
         return FISKTA_E_PARSE;
     }
 
@@ -1950,77 +1992,59 @@ static enum FisktaErr parse_at_expr(const FisktaString* tokens, i32* idx, i32 to
 
 static enum FisktaErr parse_offset(FisktaString token, i64* offset, FisktaUnit* unit)
 {
-    if (token.len <= 0) {
-        return FISKTA_E_PARSE;
-    }
-
+    // Grammar: [+-]?<DIGITS><UNIT>, consuming exactly token.len bytes.
+    // Tokens are slices and need not be NUL-terminated, so every read is
+    // bounds-checked against token.len.
     const char* p = token.bytes;
-
-    // Parse sign
-    i32 sign = 1;
-    if (*p == '+') {
-        sign = 1;
-        p++;
-    } else if (*p == '-') {
-        sign = -1;
-        p++;
-    }
-
-    // Parse number
-    if (!isdigit(*p)) {
+    const char* end = token.bytes + token.len;
+    if (!p || p == end) {
         return FISKTA_E_PARSE;
     }
 
+    bool negative = false;
+    if (*p == '+' || *p == '-') {
+        negative = (*p == '-');
+        p++;
+    }
+
+    if (p == end || !is_ascii_digit(*p)) {
+        return FISKTA_E_PARSE;
+    }
+
+    // Magnitude may reach INT64_MAX, or INT64_MAX + 1 when negative (INT64_MIN
+    // is accepted; the I/O layer avoids negating it).
+    const u64 limit = negative ? (u64)INT64_MAX + 1 : (u64)INT64_MAX;
     u64 num = 0;
-    while (isdigit(*p)) {
-        u64 new_num = num * 10 + (u64)(*p - '0');
-        if (new_num < num) {
+    while (p < end && is_ascii_digit(*p)) {
+        u64 digit = (u64)(*p - '0');
+        if (num > (limit - digit) / 10) {
             return FISKTA_E_PARSE; // Overflow
         }
-        num = new_num;
+        num = num * 10 + digit;
         p++;
     }
 
-    // Parse unit
-    if (*p == 'b') {
-        *unit = FISKTA_UNIT_BYTES;
-        p++;
-    } else if (*p == 'l') {
-        *unit = FISKTA_UNIT_LINES;
-        p++;
-    } else if (*p == 'c') {
-        *unit = FISKTA_UNIT_CHARS;
-        p++;
-    } else {
+    if (p == end || !is_unit_char(*p)) {
         return FISKTA_E_PARSE;
     }
+    FisktaUnit parsed_unit = *p == 'b' ? FISKTA_UNIT_BYTES : (*p == 'l' ? FISKTA_UNIT_LINES : FISKTA_UNIT_CHARS);
+    p++;
 
-    // Check if we consumed the entire token
-    if (p != token.bytes + token.len) {
+    if (p != end) {
         return FISKTA_E_PARSE; // Extra characters
     }
 
-    // Validate character unit limits
-    if (*unit == FISKTA_UNIT_CHARS && num > INT_MAX) {
+    if (parsed_unit == FISKTA_UNIT_CHARS && num > INT_MAX) {
         return FISKTA_E_PARSE; // Character count exceeds INT_MAX
     }
 
-    // Convert to signed and apply sign
-    if (sign < 0) {
-        u64 limit = (u64)INT64_MAX + 1;
-        if (num > limit) {
-            return FISKTA_E_PARSE; // Overflow
-        }
-        if (num == limit) {
-            *offset = INT64_MIN;
-        } else {
-            *offset = -(i64)num;
-        }
-    } else {
-        if (num > (u64)INT64_MAX) {
-            return FISKTA_E_PARSE; // Overflow
-        }
+    *unit = parsed_unit;
+    if (!negative) {
         *offset = (i64)num;
+    } else if (num == (u64)INT64_MAX + 1) {
+        *offset = INT64_MIN;
+    } else {
+        *offset = -(i64)num;
     }
     return FISKTA_E_OK;
 }

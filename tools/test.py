@@ -394,6 +394,26 @@ def tests():
              tokens=["print", r"\x00\x01\x02\xFF"], input_file="overlap.txt",
              expect=dict(stdout_sha256="3d1f57c984978ef98a18378c8166c1cb8ede02c03eeb6aee7e2f121dfeee3e56", exit=0)),
 
+        dict(id="gram-013-find-rejects-cursor-mark",
+             tokens=["find", r"c\cd"], input_file="overlap.txt",
+             expect=dict(stdout="", exit=PARSE_EXIT, stderr_contains="only valid in print/echo")),
+
+        dict(id="gram-014-until-rejects-cursor-mark",
+             tokens=["take", "until", r"d\c"], input_file="overlap.txt",
+             expect=dict(stdout="", exit=PARSE_EXIT)),
+
+        dict(id="gram-015-fail-rejects-cursor-mark",
+             tokens=["fail", r"at \c"], input_file="overlap.txt",
+             expect=dict(stdout="", exit=PARSE_EXIT)),
+
+        dict(id="gram-016-find-bad-hex-escape-reports",
+             tokens=["find", r"a\xZZ"], input_file="overlap.txt",
+             expect=dict(stdout="", exit=PARSE_EXIT, stderr_contains="expected two hex digits")),
+
+        dict(id="gram-017-find-escaped-backslash-c-is-literal",
+             tokens=["find", r"\\c", "take", "+1b"], input_file="overlap.txt",
+             expect=dict(stdout="", exit=PROGRAM_FAIL_EXIT)),
+
         # ---------- Error path tests ----------
         dict(id="error-001-unknown-operation",
              tokens=["unknown","arg"], input_file="small.txt",
@@ -855,6 +875,26 @@ def tests():
         dict(id="label-112-goto-line-end",
              tokens=["find","L03","skip","to","line-end","take","+1l"], input_file="lines.txt",
              expect=dict(stdout="L04 dddd\n", exit=0)),
+
+        dict(id="label-113-hyphen-digit-name",
+             tokens=["skip","2b","label","STAGE-1","skip","3b","skip","to","STAGE-1","take","+3b"], input_file="overlap.txt",
+             expect=dict(stdout="cde", exit=0)),
+
+        dict(id="label-114-hyphen-digit-name-with-offset",
+             tokens=["skip","2b","label","STAGE-1","skip","3b","skip","to","STAGE-1-1b","take","+3b"], input_file="overlap.txt",
+             expect=dict(stdout="bcd", exit=0)),
+
+        dict(id="label-115-hyphen-digit-name-plus-offset",
+             tokens=["skip","2b","label","STAGE-1","skip","to","STAGE-1+2b","take","+3b"], input_file="overlap.txt",
+             expect=dict(stdout="efg", exit=0)),
+
+        dict(id="label-116-inline-offset-missing-unit",
+             tokens=["skip","to","BOF+10"], input_file="overlap.txt",
+             expect=dict(stdout="", exit=PARSE_EXIT)),
+
+        dict(id="label-117-inline-offset-overflow",
+             tokens=["skip","to","cursor+99999999999999999999b"], input_file="overlap.txt",
+             expect=dict(stdout="", exit=PARSE_EXIT)),
 
         # ---------- Line semantics comprehensive tests ----------
         dict(id="line-101-forward-from-middle",
