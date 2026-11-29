@@ -90,10 +90,6 @@ typedef void (*FisktaOutputCallback)(const void* data, size_t len, void* userdat
 #define MIN_THREAD_CAP 32
 #endif
 
-// Thread sizing constants for budget calculations
-// Each ReThread is ~84 bytes + padding ≈ 100 bytes; we keep 2 lists (curr+next)
-#define RE_THREAD_BYTES 100
-#define RE_LISTS 2
 
 /*************************
  * RUNTIME CONFIGURATION *

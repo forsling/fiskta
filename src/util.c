@@ -22,37 +22,48 @@ void arena_init(Arena* a, void* mem, size_t cap)
     a->off = 0;
 }
 
-void* arena_alloc(Arena* a, size_t n, size_t align)
+bool arena_reserve(Arena* a, size_t n, size_t align, size_t* off_out)
 {
     if (!a) {
-        return NULL;
+        return false;
     }
 
     size_t a0 = align ? align : alignof(max_align_t);
-    if (a0 == 0 || (a0 & (a0 - 1)) != 0) {
-        return NULL;
+    if ((a0 & (a0 - 1)) != 0) {
+        return false;
     }
 
+    // Align the absolute address, not just the offset: callers may hand us a
+    // block that is not max-aligned. A NULL base (measuring arena) behaves as
+    // an address-0 block, i.e. offset alignment.
     size_t p = a->off;
-    if (a0 > 1) {
-        size_t mask = a0 - 1;
-        size_t rem = p & mask;
-        if (rem) {
-            size_t add = a0 - rem;
-            if (SIZE_MAX - p < add) {
-                return NULL;
-            }
-            p += add;
+    size_t mis = (size_t)(((uintptr_t)a->base + p) & (uintptr_t)(a0 - 1));
+    if (mis) {
+        size_t add = a0 - mis;
+        if (SIZE_MAX - p < add) {
+            return false;
         }
+        p += add;
     }
 
     if (p > a->cap || n > a->cap - p) {
-        return NULL;
+        return false;
     }
 
-    void* ptr = a->base + p;
     a->off = p + n;
-    return ptr;
+    if (off_out) {
+        *off_out = p;
+    }
+    return true;
+}
+
+void* arena_alloc(Arena* a, size_t n, size_t align)
+{
+    size_t off;
+    if (!a || !a->base || !arena_reserve(a, n, align, &off)) {
+        return NULL;
+    }
+    return a->base + off;
 }
 
 size_t safe_align(size_t x, size_t align)
@@ -194,7 +205,7 @@ FisktaString parse_hex_to_bytes(FisktaString hex_str, char* str_pool, size_t* st
         return out;
     }
 
-    char* dst = str_pool + *str_pool_off;
+    char* dst = str_pool ? str_pool + *str_pool_off : NULL; // NULL: count-only
     size_t dst_pos = 0;
     int pending_nibble = -1;
 
@@ -212,7 +223,10 @@ FisktaString parse_hex_to_bytes(FisktaString hex_str, char* str_pool, size_t* st
         if (pending_nibble < 0) {
             pending_nibble = nibble;
         } else {
-            dst[dst_pos++] = (char)((pending_nibble << 4) | nibble);
+            if (dst) {
+                dst[dst_pos] = (char)((pending_nibble << 4) | nibble);
+            }
+            dst_pos++;
             pending_nibble = -1;
         }
     }
@@ -296,7 +310,7 @@ FisktaString parse_string_to_bytes(FisktaString str, char* str_pool, size_t* str
                 // Cursor marks don't add bytes to output, just track positions.
                 // They only have meaning where the caller collects them
                 // (print/echo); elsewhere they are rejected, not dropped.
-                if (!cursor_marks_out || !cursor_offsets_out) {
+                if (!cursor_marks_out) {
                     goto parse_err;
                 }
                 i++;
@@ -329,40 +343,50 @@ FisktaString parse_string_to_bytes(FisktaString str, char* str_pool, size_t* str
         return out;
     }
 
-    char* dst = str_pool + *str_pool_off;
+    // str_pool == NULL: count-only (validate and reserve, store nothing)
+    char* dst = str_pool ? str_pool + *str_pool_off : NULL;
     size_t dst_pos = 0;
+#define PUT_BYTE(c)                     \
+    do {                                \
+        if (dst) {                      \
+            dst[dst_pos] = (char)(c);   \
+        }                               \
+        dst_pos++;                      \
+    } while (0)
 
     for (size_t i = 0; i < src_len; i++) {
         if (str.bytes[i] == '\\' && i + 1 < src_len) {
             char esc = str.bytes[i + 1];
             if (esc == 'n') {
-                dst[dst_pos++] = '\n';
+                PUT_BYTE('\n');
                 i++;
                 continue;
             }
             if (esc == 't') {
-                dst[dst_pos++] = '\t';
+                PUT_BYTE('\t');
                 i++;
                 continue;
             }
             if (esc == 'r') {
-                dst[dst_pos++] = '\r';
+                PUT_BYTE('\r');
                 i++;
                 continue;
             }
             if (esc == '0') {
-                dst[dst_pos++] = '\0';
+                PUT_BYTE('\0');
                 i++;
                 continue;
             }
             if (esc == '\\') {
-                dst[dst_pos++] = '\\';
+                PUT_BYTE('\\');
                 i++;
                 continue;
             }
             if (esc == 'c' || esc == 'C') {
                 // Track offset where cursor should be inserted
-                cursor_offsets_out[*cursor_marks_out] = (i32)dst_pos;
+                if (cursor_offsets_out) {
+                    cursor_offsets_out[*cursor_marks_out] = (i32)dst_pos;
+                }
                 (*cursor_marks_out)++;
                 i++;
                 continue;
@@ -376,16 +400,17 @@ FisktaString parse_string_to_bytes(FisktaString str, char* str_pool, size_t* str
                 if (hi < 0 || lo < 0) {
                     goto parse_err;
                 }
-                dst[dst_pos++] = (char)((hi << 4) | lo);
+                PUT_BYTE((char)((hi << 4) | lo));
                 i += 3;
                 continue;
             }
-            dst[dst_pos++] = '\\';
+            PUT_BYTE('\\');
             continue;
         }
-        dst[dst_pos++] = str.bytes[i];
+        PUT_BYTE(str.bytes[i]);
     }
 
+#undef PUT_BYTE
     *str_pool_off = new_off;
     out.bytes = dst;
     out.len = dst_len;

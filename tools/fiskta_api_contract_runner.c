@@ -8,6 +8,7 @@
 #include "fiskta.h"
 #include "fiskta_types.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,21 +152,39 @@ int main(int argc, char** argv)
     req_rc = fiskta_program_requirements(token_count, tokens, &opts, &req);
     snapshot_error(&req_err, req_msg, sizeof(req_msg));
 
+    int misaligned_failures = 0;
     if (req_rc == FISKTA_EXIT_OK) {
-        size_t arena_size = req.arena_bytes > 0 ? req.arena_bytes : 1;
-        void* arena = malloc(arena_size);
-        FisktaProgram prog = { 0 };
-        FisktaRuntimeBuffers buffers = { 0 };
-
-        if (!arena) {
+        // The arena size must suffice for a block of ANY alignment, so build
+        // at every byte offset within a max_align_t-sized window.
+        const size_t max_shift = 16;
+        size_t alloc_size = req.arena_bytes + max_shift;
+        unsigned char* block = malloc(alloc_size);
+        if (!block) {
             fprintf(stderr, "runner: malloc failed\n");
             free(tokens);
             return 11;
         }
 
-        build_rc = fiskta_build_program(token_count, tokens, &opts, &prog, arena, req.arena_bytes, &buffers);
-        snapshot_error(&build_err, build_msg, sizeof(build_msg));
-        free(arena);
+        for (size_t shift = 0; shift < max_shift; ++shift) {
+            FisktaProgram prog = { 0 };
+            FisktaRuntimeBuffers buffers = { 0 };
+            int rc = fiskta_build_program(token_count, tokens, &opts, &prog, block + shift, req.arena_bytes, &buffers);
+            if (shift == 0) {
+                build_rc = rc;
+                snapshot_error(&build_err, build_msg, sizeof(build_msg));
+            }
+            if (rc != FISKTA_EXIT_OK) {
+                misaligned_failures++;
+                continue;
+            }
+            // Slices with alignment requirements must actually be aligned.
+            if (((uintptr_t)prog.clauses % _Alignof(FisktaClause)) != 0
+                || (buffers.regex.curr && ((uintptr_t)buffers.regex.curr % _Alignof(ReThread)) != 0)
+                || (buffers.clause_ranges && ((uintptr_t)buffers.clause_ranges % _Alignof(FisktaRange)) != 0)) {
+                misaligned_failures++;
+            }
+        }
+        free(block);
     } else {
         build_msg[0] = '\0';
     }
@@ -181,7 +200,8 @@ int main(int argc, char** argv)
     printf("build_rc=%d\n", build_rc);
     printf("build_err_code=%d\n", (int)build_err);
     printf("build_err_msg=%s\n", build_msg);
-    printf("contract_violation=%d\n", (req_rc == FISKTA_EXIT_OK && build_rc != FISKTA_EXIT_OK) ? 1 : 0);
+    printf("misaligned_failures=%d\n", misaligned_failures);
+    printf("contract_violation=%d\n", (req_rc == FISKTA_EXIT_OK && (build_rc != FISKTA_EXIT_OK || misaligned_failures > 0)) ? 1 : 0);
 
     free(tokens);
     return 0;

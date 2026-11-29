@@ -12,6 +12,10 @@ typedef struct {
 } Arena;
 
 void arena_init(Arena* a, void* mem, size_t cap);
+// Reserve n bytes aligned to `align` (0 = max_align_t); returns the offset in
+// *off_out. Works with a NULL base for measuring layouts without memory.
+bool arena_reserve(Arena* a, size_t n, size_t align, size_t* off_out);
+// Like arena_reserve but returns a pointer; NULL on failure or NULL base.
 void* arena_alloc(Arena* a, size_t n, size_t align);
 size_t safe_align(size_t x, size_t align);
 int add_overflow(size_t a, size_t b, size_t* out);

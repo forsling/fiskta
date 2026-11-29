@@ -58,7 +58,16 @@ typedef struct {
     int next_counter_id; // For allocating counter IDs to quantified groups
     unsigned char has_lazy; // 1 if any lazy quantifier seen
     FisktaString pattern; // Pattern being compiled (for error messages)
+    ReInst sink_ins; // Write target in count-only mode (ins == NULL)
 } ReB;
+
+// Instruction slot for writing/patching. In count-only mode (no instruction
+// storage) all writes land in a throwaway sink; the compiler never reads
+// instructions back, so counts and errors are identical in both modes.
+static inline ReInst* ins_at(ReB* b, int pc)
+{
+    return b->ins ? &b->ins[pc] : &b->sink_ins;
+}
 
 static enum FisktaErr emit_inst(ReB* b, ReOp op, int x, int y, unsigned char ch, int cls_idx, int* out_idx)
 {
@@ -69,11 +78,12 @@ static enum FisktaErr emit_inst(ReB* b, ReOp op, int x, int y, unsigned char ch,
         return FISKTA_E_CAPACITY;
     }
     int idx = b->nins++;
-    b->ins[idx].op = op;
-    b->ins[idx].x = x;
-    b->ins[idx].y = y;
-    b->ins[idx].ch = ch;
-    b->ins[idx].cls_idx = cls_idx;
+    ReInst* in = ins_at(b, idx);
+    in->op = op;
+    in->x = x;
+    in->y = y;
+    in->ch = ch;
+    in->cls_idx = cls_idx;
     if (out_idx) {
         *out_idx = idx;
     }
@@ -88,7 +98,9 @@ static enum FisktaErr emit_class(ReB* b, const ReClass* src, int* idx_out)
             b->ncls + 1, b->cls_cap);
         return FISKTA_E_CAPACITY;
     }
-    b->cls[b->ncls] = *src;
+    if (b->cls) {
+        b->cls[b->ncls] = *src;
+    }
     *idx_out = b->ncls++;
     return FISKTA_E_OK;
 }
@@ -762,12 +774,12 @@ static enum FisktaErr compile_alt_sequence(ReB* b, FisktaString pat, size_t len,
     // 4) Continuation point and patching
     int cont = b->nins;
     for (int i = 0; i < nalt; ++i) {
-        b->ins[jmp_pc[i]].x = cont;
+        ins_at(b, jmp_pc[i])->x = cont;
     }
 
     for (int i = 0; i < nalt - 1; ++i) {
-        b->ins[split_pc[i]].x = alt_start_pc[i];
-        b->ins[split_pc[i]].y = (i + 1 < nalt - 1) ? split_pc[i + 1] : alt_start_pc[nalt - 1];
+        ins_at(b, split_pc[i])->x = alt_start_pc[i];
+        ins_at(b, split_pc[i])->y = (i + 1 < nalt - 1) ? split_pc[i + 1] : alt_start_pc[nalt - 1];
     }
 
     // Set nullable output if caller requested it
@@ -931,21 +943,21 @@ static enum FisktaErr emit_counter_loop_tail(ReB* b, int counter_id, int loop_st
     }
 
     if (is_lazy) {
-        b->ins[split_pc].x = exit_branch;
-        b->ins[split_pc].y = loop_branch;
+        ins_at(b, split_pc)->x = exit_branch;
+        ins_at(b, split_pc)->y = loop_branch;
     } else {
-        b->ins[split_pc].x = loop_branch;
-        b->ins[split_pc].y = exit_branch;
+        ins_at(b, split_pc)->x = loop_branch;
+        ins_at(b, split_pc)->y = exit_branch;
     }
 
     if (entry_split_pc >= 0) {
         int after_loop = b->nins;
         if (is_lazy) {
-            b->ins[entry_split_pc].x = after_loop;
-            b->ins[entry_split_pc].y = loop_start;
+            ins_at(b, entry_split_pc)->x = after_loop;
+            ins_at(b, entry_split_pc)->y = loop_start;
         } else {
-            b->ins[entry_split_pc].x = loop_start;
-            b->ins[entry_split_pc].y = after_loop;
+            ins_at(b, entry_split_pc)->x = loop_start;
+            ins_at(b, entry_split_pc)->y = after_loop;
         }
     }
 
@@ -1106,11 +1118,11 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
             if (is_lazy) {
-                b->ins[split_pc].x = b->nins; // skip first -> lazy
-                b->ins[split_pc].y = group_start; // take second
+                ins_at(b, split_pc)->x = b->nins; // skip first -> lazy
+                ins_at(b, split_pc)->y = group_start; // take second
             } else {
-                b->ins[split_pc].x = group_start; // take first -> greedy
-                b->ins[split_pc].y = b->nins; // skip second
+                ins_at(b, split_pc)->x = group_start; // take first -> greedy
+                ins_at(b, split_pc)->y = b->nins; // skip second
             }
             if (out_nullable) {
                 *out_nullable = true;
@@ -1132,11 +1144,11 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
             if (is_lazy) {
-                b->ins[split_pc].x = b->nins; // stop first -> lazy
-                b->ins[split_pc].y = group_start; // loop second
+                ins_at(b, split_pc)->x = b->nins; // stop first -> lazy
+                ins_at(b, split_pc)->y = group_start; // loop second
             } else {
-                b->ins[split_pc].x = group_start; // loop first -> greedy
-                b->ins[split_pc].y = b->nins; // stop second
+                ins_at(b, split_pc)->x = group_start; // loop first -> greedy
+                ins_at(b, split_pc)->y = b->nins; // stop second
             }
             if (out_nullable) {
                 *out_nullable = true;
@@ -1154,11 +1166,11 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
             if (is_lazy) {
-                b->ins[split_pc].x = b->nins; // stop first -> lazy
-                b->ins[split_pc].y = group_start; // loop second
+                ins_at(b, split_pc)->x = b->nins; // stop first -> lazy
+                ins_at(b, split_pc)->y = group_start; // loop second
             } else {
-                b->ins[split_pc].x = group_start; // loop first -> greedy
-                b->ins[split_pc].y = b->nins; // stop second
+                ins_at(b, split_pc)->x = group_start; // loop first -> greedy
+                ins_at(b, split_pc)->y = b->nins; // stop second
             }
             if (out_nullable) {
                 *out_nullable = inner_nullable;
@@ -1401,11 +1413,11 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
             if (is_lazy) {
-                b->ins[idx_split].x = b->nins; // skip first -> lazy
-                b->ins[idx_split].y = idx_atom; // take second
+                ins_at(b, idx_split)->x = b->nins; // skip first -> lazy
+                ins_at(b, idx_split)->y = idx_atom; // take second
             } else {
-                b->ins[idx_split].x = idx_atom; // take first -> greedy
-                b->ins[idx_split].y = b->nins; // skip second
+                ins_at(b, idx_split)->x = idx_atom; // take first -> greedy
+                ins_at(b, idx_split)->y = b->nins; // skip second
             }
             // ? makes result nullable
             nullable = true;
@@ -1440,11 +1452,11 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
             if (is_lazy) {
-                b->ins[idx_split].x = b->nins; // stop first -> lazy
-                b->ins[idx_split].y = idx_atom; // loop second
+                ins_at(b, idx_split)->x = b->nins; // stop first -> lazy
+                ins_at(b, idx_split)->y = idx_atom; // loop second
             } else {
-                b->ins[idx_split].x = idx_atom; // loop first -> greedy
-                b->ins[idx_split].y = b->nins; // stop second
+                ins_at(b, idx_split)->x = idx_atom; // loop first -> greedy
+                ins_at(b, idx_split)->y = b->nins; // stop second
             }
             // * makes result nullable
             nullable = true;
@@ -1474,11 +1486,11 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
                 return e;
             }
             if (is_lazy) {
-                b->ins[idx_split].x = b->nins; // stop first -> lazy
-                b->ins[idx_split].y = idx_atom; // loop second
+                ins_at(b, idx_split)->x = b->nins; // stop first -> lazy
+                ins_at(b, idx_split)->y = idx_atom; // loop second
             } else {
-                b->ins[idx_split].x = idx_atom; // loop first -> greedy
-                b->ins[idx_split].y = b->nins; // stop second
+                ins_at(b, idx_split)->x = idx_atom; // loop first -> greedy
+                ins_at(b, idx_split)->y = b->nins; // stop second
             }
             // + doesn't make result nullable (requires at least one match)
             nullable = false;
@@ -1604,9 +1616,9 @@ enum FisktaErr re_compile_into(FisktaString pattern,
     if (ins_start > ins_cap || cls_start > cls_cap) {
         return FISKTA_E_CAPACITY;
     }
-    b.ins = ins_base + ins_start;
+    b.ins = ins_base ? ins_base + ins_start : NULL;
     b.ins_cap = ins_cap - ins_start;
-    b.cls = cls_base + cls_start;
+    b.cls = cls_base ? cls_base + cls_start : NULL;
     b.cls_cap = cls_cap - cls_start;
     b.nins = 0;
     b.ncls = 0;

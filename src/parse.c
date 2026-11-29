@@ -7,7 +7,6 @@
 #include "util.h"
 #include <ctype.h>
 #include <limits.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define TOK_BYTES(tokens, idx) ((tokens)[idx].bytes)
@@ -442,33 +441,29 @@ static FisktaString copy_raw_to_pool(FisktaString src, char* str_pool, size_t* s
         }
         return out;
     }
-    char* dst = str_pool + *str_pool_off;
-    if (src.len > 0) {
-        memcpy(dst, src.bytes, src.len);
+    // Count-only mode (str_pool == NULL): reserve space, keep pointing at the
+    // token so later validation of the raw pattern still sees its bytes.
+    const char* bytes = src.bytes;
+    if (str_pool) {
+        char* dst = str_pool + *str_pool_off;
+        if (src.len > 0) {
+            memcpy(dst, src.bytes, src.len);
+        }
+        bytes = dst;
     }
     *str_pool_off = new_off;
-    out.bytes = dst;
+    out.bytes = bytes;
     out.len = src.len;
     return out;
 }
 
 static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* plan, i32 err_pos)
 {
-    enum FisktaErr err;
-    i32 est;
-    size_t cls_cap = 0;
-    ReInst* ins = NULL;
-    ReClass* cls = NULL;
-    FisktaReProg prog = { 0 };
-    ReProgRequirements req;
-    int ins_used = 0;
-    int cls_used = 0;
-
     if (!plan) {
         return FISKTA_E_PARSE;
     }
 
-    err = check_pattern_len(pat_tok, err_pos);
+    enum FisktaErr err = check_pattern_len(pat_tok, err_pos);
     if (err != FISKTA_E_OK) {
         return err;
     }
@@ -478,35 +473,28 @@ static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* p
         return FISKTA_E_PARSE;
     }
 
-    est = estimate_regex_instructions(pat_tok);
+    i32 est = estimate_regex_instructions(pat_tok);
     if (est <= 0) {
         error_set(FISKTA_E_OOM, err_pos, "regex instruction estimate overflow");
         return FISKTA_E_OOM;
     }
+    // check_pattern_len bounds pat_tok.len, so this fits in an int.
+    int cls_cap = pat_tok.len > 0 ? (int)pat_tok.len : 1;
 
-    cls_cap = pat_tok.len > 0 ? pat_tok.len : 1;
-    ins = calloc((size_t)est, sizeof(*ins));
-    cls = calloc(cls_cap, sizeof(*cls));
-    if (!ins || !cls) {
-        free(ins);
-        free(cls);
-        error_set(FISKTA_E_OOM, err_pos, "regex preflight allocation failed");
-        return FISKTA_E_OOM;
-    }
-
-    err = re_compile_into(pat_tok, &prog, ins, est, &ins_used, cls, (int)cls_cap, &cls_used);
+    // Count-only compile: exact instruction/class counts, no storage needed.
+    FisktaReProg prog = { 0 };
+    int ins_used = 0;
+    int cls_used = 0;
+    err = re_compile_into(pat_tok, &prog, NULL, est, &ins_used, NULL, cls_cap, &cls_used);
     if (err != FISKTA_E_OK) {
-        free(ins);
-        free(cls);
         return err;
     }
 
+    ReProgRequirements req;
     regex_prog_requirements(&prog, &req);
 
     if (plan->re_ins_actual > INT32_MAX - ins_used || plan->re_classes_actual > INT32_MAX - cls_used
         || plan->re_ins_estimate > INT32_MAX - est) {
-        free(ins);
-        free(cls);
         error_set(FISKTA_E_OOM, err_pos, "regex preflight totals overflow");
         return FISKTA_E_OOM;
     }
@@ -521,12 +509,12 @@ static enum FisktaErr preflight_measure_regex(FisktaString pat_tok, ParsePlan* p
     if (req.seen_bytes > plan->re_seen_bytes_max) {
         plan->re_seen_bytes_max = req.seen_bytes;
     }
-
-    free(ins);
-    free(cls);
     return FISKTA_E_OK;
 }
 
+// Validate the whole program with a count-only parse_build() against the
+// plan's capacities. Catches anything the dry-run scan does not and proves the
+// plan is large enough, without allocating.
 static enum FisktaErr preflight_validate_with_build(i32 token_count, const FisktaString* tokens,
     const char* in_path, const ParsePlan* plan)
 {
@@ -534,34 +522,14 @@ static enum FisktaErr preflight_validate_with_build(i32 token_count, const Fiskt
     size_t op_cap = (plan && plan->total_ops > 0) ? (size_t)plan->total_ops : 1;
     size_t str_cap = (plan && plan->needle_bytes > 0) ? plan->needle_bytes : 1;
     size_t offset_cap = (plan && plan->sum_inline_lits > 0) ? (size_t)plan->sum_inline_lits : 0;
-    FisktaClause* clauses = calloc(clause_cap, sizeof(*clauses));
-    FisktaOp* ops = calloc(op_cap, sizeof(*ops));
-    char* str_pool = calloc(str_cap, sizeof(*str_pool));
-    i32* offset_pool = (offset_cap > 0) ? calloc(offset_cap, sizeof(*offset_pool)) : NULL;
     FisktaProgram prg = { 0 };
     const char* path_out = NULL;
-    enum FisktaErr err;
 
-    if (!clauses || !ops || !str_pool || (offset_cap > 0 && !offset_pool)) {
-        free(clauses);
-        free(ops);
-        free(str_pool);
-        free(offset_pool);
-        error_set(FISKTA_E_OOM, -1, "parse preflight validation allocation failed");
-        return FISKTA_E_OOM;
-    }
-
-    err = parse_build(token_count, tokens, in_path, &prg, &path_out,
-        clauses, clause_cap,
-        ops, op_cap,
-        str_pool, str_cap,
-        offset_pool, offset_cap);
-
-    free(clauses);
-    free(ops);
-    free(str_pool);
-    free(offset_pool);
-    return err;
+    return parse_build(token_count, tokens, in_path, &prg, &path_out,
+        NULL, clause_cap,
+        NULL, op_cap,
+        NULL, str_cap,
+        NULL, offset_cap);
 }
 
 enum FisktaErr parse_preflight(i32 token_count, const FisktaString* tokens, const char* in_path, ParsePlan* plan, const char** in_path_out)
@@ -897,10 +865,18 @@ enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const ch
     // Input path is passed separately
     *in_path_out = in_path;
 
-    // Initialize program with preallocated buffers
+    // Initialize program with preallocated buffers.
+    //
+    // Count-only mode: with clauses_buf/ops_buf/str_pool/offset_pool all NULL,
+    // the parse runs in full (same validation, same capacity checks against
+    // the given caps) but stores nothing; ops and clauses go to a local sink.
+    // parse_preflight uses this to validate without allocating.
     prg->clauses = clauses_buf;
     prg->clause_count = 0;
     prg->name_count = 0;
+    FisktaClause sink_clause;
+    FisktaOp sink_op;
+    FisktaClauseLink last_link = FISKTA_LINK_NONE;
 
     // Track string pool and offset pool usage
     size_t str_pool_off = 0;
@@ -916,8 +892,8 @@ enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const ch
             error_set(FISKTA_E_CAPACITY, -1, "parser clause capacity mismatch");
             return FISKTA_E_CAPACITY;
         }
-        FisktaClause* clause = &prg->clauses[prg->clause_count];
-        clause->ops = ops_buf + op_cursor;
+        FisktaClause* clause = clauses_buf ? &clauses_buf[prg->clause_count] : &sink_clause;
+        clause->ops = ops_buf ? ops_buf + op_cursor : NULL;
         clause->op_count = 0;
         clause->link = FISKTA_LINK_NONE; // Default to no link
 
@@ -938,7 +914,7 @@ enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const ch
                 error_set(FISKTA_E_CAPACITY, -1, "parser op capacity mismatch");
                 return FISKTA_E_CAPACITY;
             }
-            FisktaOp* op = &clause->ops[clause->op_count];
+            FisktaOp* op = clause->ops ? &clause->ops[clause->op_count] : &sink_op;
             enum FisktaErr err = parse_op(tokens, &idx, token_count, op, prg, &labels,
                 str_pool, &str_pool_off, str_pool_cap,
                 offset_pool, &offset_pool_off, offset_pool_cap);
@@ -961,14 +937,14 @@ enum FisktaErr parse_build(i32 token_count, const FisktaString* tokens, const ch
                 idx++;
             }
         }
+        last_link = clause->link;
     }
 
     prg->name_count = labels.count;
 
     // Check for trailing link operators (OR, THEN, AND without following clause)
     if (prg->clause_count > 0) {
-        const FisktaClause* last_clause = &prg->clauses[prg->clause_count - 1];
-        if (last_clause->link != FISKTA_LINK_NONE) {
+        if (last_link != FISKTA_LINK_NONE) {
             if (token_count > 0) {
                 const FisktaString tail_tok = tokens[token_count - 1];
                 error_set(FISKTA_E_PARSE, token_count - 1, "dangling '%.*s' without following clause", FSTR_ARG(tail_tok));
@@ -1790,7 +1766,7 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
 
         if (estimated_marks > 0) {
             size_t marks_needed;
-            if (!offset_pool || !offset_pool_off
+            if (!offset_pool_off
                 || add_overflow((size_t)*offset_pool_off, (size_t)estimated_marks, &marks_needed)
                 || marks_needed > offset_pool_cap) {
                 error_set(FISKTA_E_CAPACITY, cmd_idx, "print cursor offset capacity exceeded");
@@ -1801,7 +1777,7 @@ static enum FisktaErr parse_op(const FisktaString* tokens, i32* idx, i32 token_c
         err = FISKTA_E_OK;
         i32 parsed_marks = 0;
 
-        // Allocate offset array if there are cursor marks
+        // Offsets for cursor marks (NULL offset_pool: count-only mode)
         i32* offsets = NULL;
         if (offset_pool && offset_pool_off) {
             offsets = offset_pool + *offset_pool_off;

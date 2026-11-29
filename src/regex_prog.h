@@ -73,6 +73,10 @@ typedef struct FisktaReProg {
 
 // Compile pattern into preallocated pools; appends instructions/classes to the pools.
 // Starts at offsets *ins_used / *cls_used and ADVANCES them on success.
+//
+// Count-only mode: pass ins_base == NULL and cls_base == NULL (caps still
+// apply as limits). Nothing is stored; *ins_used / *cls_used advance and the
+// same errors are reported as for a real compile. out->ins/classes are NULL.
 enum FisktaErr re_compile_into(FisktaString pattern,
     FisktaReProg* out,
     ReInst* ins_base, int ins_cap, int* ins_used,

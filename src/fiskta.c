@@ -116,8 +116,8 @@ static int compute_thread_cap_from_budget(size_t total_budget, size_t max_seen_b
 
     size_t thread_budget = total_budget - seen_total;
 
-    // Each thread needs ~100 bytes, and we keep 2 lists (curr + next)
-    size_t thread_bytes_total = RE_THREAD_BYTES * RE_LISTS;
+    // Two thread lists (curr + next), each entry a ReThread
+    size_t thread_bytes_total = sizeof(ReThread) * 2;
     int thread_cap = (int)(thread_budget / thread_bytes_total);
 
     if (thread_cap < MIN_THREAD_CAP) {
@@ -204,6 +204,90 @@ static enum FisktaErr compute_build_layout(const ParsePlan* plan, size_t regex_b
 
     out->regex_thread_bytes = (size_t)out->regex_thread_cap_alloc * sizeof(ReThread);
     return FISKTA_E_OK;
+}
+
+// Pointers to every arena slice. Absent slices (e.g. regex buffers when the
+// program has no regex) stay NULL.
+typedef struct {
+    unsigned char* search_buf;
+    FisktaClause* clauses;
+    FisktaOp* ops;
+    char* str_pool;
+    ReThread* re_curr_thr;
+    ReThread* re_next_thr;
+    unsigned char* seen_curr;
+    unsigned char* seen_next;
+    FisktaReProg* re_progs;
+    ReInst* re_ins;
+    ReClass* re_cls;
+    i32* offset_pool;
+    FisktaRange* clause_ranges;
+    LabelWrite* clause_labels;
+    char* clause_inline;
+} ArenaSlices;
+
+// Single source of truth for the arena layout. fiskta_program_requirements()
+// runs it on a measuring arena (NULL base, unbounded cap) to size the block;
+// fiskta_build_program() runs it on the caller's block. Same order, same
+// alignment, so the measured size is exact.
+//
+// The first reservation aligns the start to max_align_t, so the layout after it
+// is independent of the caller's block alignment; arena_bytes_for_layout()
+// adds the worst-case padding for that first step.
+static bool carve_arena(Arena* a, const BuildLayout* L, ArenaSlices* out)
+{
+    bool ok = arena_reserve(a, 0, alignof(max_align_t), NULL);
+    memset(out, 0, sizeof(*out));
+
+#define CARVE(field, nbytes, type)                                          \
+    do {                                                                    \
+        size_t off_;                                                        \
+        if (ok && arena_reserve(a, (nbytes), alignof(type), &off_)) {       \
+            out->field = a->base ? (void*)(a->base + off_) : NULL;          \
+        } else {                                                            \
+            ok = false;                                                     \
+        }                                                                   \
+    } while (0)
+
+    CARVE(search_buf, L->search_buf_cap, unsigned char);
+    CARVE(clauses, L->clauses_bytes, FisktaClause);
+    CARVE(ops, L->ops_bytes, FisktaOp);
+    CARVE(str_pool, L->str_pool_bytes, char);
+    if (L->has_regex) {
+        CARVE(re_curr_thr, L->regex_thread_bytes, ReThread);
+        CARVE(re_next_thr, L->regex_thread_bytes, ReThread);
+        CARVE(seen_curr, L->regex_seen_bytes_each, u32);
+        CARVE(seen_next, L->regex_seen_bytes_each, u32);
+        CARVE(re_progs, L->re_prog_bytes, FisktaReProg);
+        CARVE(re_ins, L->re_ins_bytes, ReInst);
+        CARVE(re_cls, L->re_cls_bytes, ReClass);
+    }
+    if (L->offset_pool_bytes > 0) {
+        CARVE(offset_pool, L->offset_pool_bytes, i32);
+    }
+    if (L->ranges_bytes > 0) {
+        CARVE(clause_ranges, L->ranges_bytes, FisktaRange);
+    }
+    if (L->labels_bytes > 0) {
+        CARVE(clause_labels, L->labels_bytes, LabelWrite);
+    }
+    if (L->inline_bytes > 0) {
+        CARVE(clause_inline, L->inline_bytes, char);
+    }
+#undef CARVE
+    return ok;
+}
+
+// Exact arena size for a layout, valid for a block of any alignment.
+static bool arena_bytes_for_layout(const BuildLayout* L, size_t* out)
+{
+    Arena measure;
+    ArenaSlices unused;
+    arena_init(&measure, NULL, SIZE_MAX);
+    if (!carve_arena(&measure, L, &unused)) {
+        return false;
+    }
+    return add_overflow(measure.off, alignof(max_align_t) - 1, out) == 0;
 }
 
 // Iteration result status
@@ -703,60 +787,11 @@ FISKTA_API int fiskta_program_requirements(i32 token_count, const FisktaString* 
     out->regex_cls_bytes = layout.re_cls_bytes;
     out->str_pool_bytes = layout.str_pool_bytes;
 
-    /****************************************************
-     * PHASE 3: COMPUTE TOTAL ARENA SIZE WITH ALIGNMENT *
-     ****************************************************/
-    size_t search_buf_size = 0, clauses_size = 0, ops_size = 0, re_prog_size = 0, re_ins_size = 0, re_cls_size = 0, str_pool_size = 0;
-    if (align_or_fail(layout.search_buf_cap, alignof(unsigned char), &search_buf_size) != 0
-        || align_or_fail(layout.clauses_bytes, alignof(FisktaClause), &clauses_size) != 0
-        || align_or_fail(layout.ops_bytes, alignof(FisktaOp), &ops_size) != 0
-        || align_or_fail(layout.re_prog_bytes, alignof(FisktaReProg), &re_prog_size) != 0
-        || align_or_fail(layout.re_ins_bytes, alignof(ReInst), &re_ins_size) != 0
-        || align_or_fail(layout.re_cls_bytes, alignof(ReClass), &re_cls_size) != 0
-        || align_or_fail(layout.str_pool_bytes, alignof(char), &str_pool_size) != 0) {
-        return FISKTA_EXIT_RESOURCE;
-    }
-
-    // Two thread buffers + two seen arrays
-    size_t re_seen_size = 0;
-    size_t re_thrbufs_size = 0;
-    if (layout.has_regex) {
-        size_t re_thrbufs_aligned = 0;
-        if (add_overflow(layout.regex_seen_bytes_each, layout.regex_seen_bytes_each, &re_seen_size)) {
-            error_set(FISKTA_E_OOM, -1, "regex 'seen' size overflow");
-            return FISKTA_EXIT_RESOURCE;
-        }
-        if (align_or_fail(layout.regex_thread_bytes, alignof(ReThread), &re_thrbufs_aligned) != 0) {
-            return FISKTA_EXIT_RESOURCE;
-        }
-        if (mul_overflow(re_thrbufs_aligned, 2, &re_thrbufs_size)) {
-            error_set(FISKTA_E_OOM, -1, "thread buffer size overflow");
-            return FISKTA_EXIT_RESOURCE;
-        }
-    }
-
-    // Staging buffers (already computed above, but need alignment)
-    size_t ranges_size = 0, labels_size = 0, inline_size = 0, offset_pool_size = 0;
-    if (plan.sum_take_ops > 0) {
-        if (align_or_fail(layout.ranges_bytes, alignof(FisktaRange), &ranges_size) != 0) {
-            return FISKTA_EXIT_RESOURCE;
-        }
-    }
-    if (plan.sum_label_ops > 0) {
-        if (align_or_fail(layout.labels_bytes, alignof(LabelWrite), &labels_size) != 0) {
-            return FISKTA_EXIT_RESOURCE;
-        }
-    }
-    if (plan.sum_inline_lits > 0) {
-        if (align_or_fail(layout.inline_bytes, alignof(char), &inline_size) != 0
-            || align_or_fail(layout.offset_pool_bytes, alignof(i32), &offset_pool_size) != 0) {
-            return FISKTA_EXIT_RESOURCE;
-        }
-    }
-
-    // Sum everything with overflow checking
-    size_t total = search_buf_size;
-    if (add_overflow(total, clauses_size, &total) || add_overflow(total, ops_size, &total) || add_overflow(total, re_prog_size, &total) || add_overflow(total, re_ins_size, &total) || add_overflow(total, re_cls_size, &total) || add_overflow(total, str_pool_size, &total) || add_overflow(total, re_thrbufs_size, &total) || add_overflow(total, re_seen_size, &total) || add_overflow(total, offset_pool_size, &total) || add_overflow(total, ranges_size, &total) || add_overflow(total, labels_size, &total) || add_overflow(total, inline_size, &total) || add_overflow(total, 64, &total)) { // small cushion
+    /**************************************************
+     * PHASE 3: EXACT ARENA SIZE (SAME CARVE AS BUILD) *
+     **************************************************/
+    size_t total = 0;
+    if (!arena_bytes_for_layout(&layout, &total)) {
         error_set(FISKTA_E_OOM, -1, "arena size overflow");
         return FISKTA_EXIT_RESOURCE;
     }
@@ -797,9 +832,6 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
         }
     }
 
-    // Perform same build logic as build_program(), but use provided arena
-    // This is essentially a copy of build_program() with malloc() replaced
-
     /****************************
      * PHASE 1: PREFLIGHT PARSE *
      ****************************/
@@ -819,54 +851,39 @@ FISKTA_API int fiskta_build_program(i32 token_count, const FisktaString* tokens,
         return err_to_exit_code(e);
     }
 
-    /*******************************
-     * PHASE 3: USE PROVIDED ARENA *
-     *******************************/
+    /*********************************************
+     * PHASE 3: CARVE SLICES FROM PROVIDED ARENA *
+     *********************************************/
     Arena arena;
     arena_init(&arena, arena_block, arena_size);
-
-    /*******************************************************
-     * PHASE 4: CARVE ARENA SLICES (SAME AS BUILD_PROGRAM) *
-     *******************************************************/
-    unsigned char* search_buf = arena_alloc(&arena, layout.search_buf_cap, alignof(unsigned char));
-    FisktaClause* clauses_buf = arena_alloc(&arena, layout.clauses_bytes, alignof(FisktaClause));
-    FisktaOp* ops_buf = arena_alloc(&arena, layout.ops_bytes, alignof(FisktaOp));
-    ReThread* re_curr_thr = NULL;
-    ReThread* re_next_thr = NULL;
-    unsigned char* seen_curr = NULL;
-    unsigned char* seen_next = NULL;
-    FisktaReProg* re_progs = NULL;
-    ReInst* re_ins = NULL;
-    ReClass* re_cls = NULL;
-    char* str_pool = arena_alloc(&arena, layout.str_pool_bytes, alignof(char));
-    if (layout.has_regex) {
-        re_curr_thr = arena_alloc(&arena, layout.regex_thread_bytes, alignof(ReThread));
-        re_next_thr = arena_alloc(&arena, layout.regex_thread_bytes, alignof(ReThread));
-        seen_curr = arena_alloc(&arena, layout.regex_seen_bytes_each, alignof(u32));
-        seen_next = arena_alloc(&arena, layout.regex_seen_bytes_each, alignof(u32));
-        re_progs = arena_alloc(&arena, layout.re_prog_bytes, alignof(FisktaReProg));
-        re_ins = arena_alloc(&arena, layout.re_ins_bytes, alignof(ReInst));
-        re_cls = arena_alloc(&arena, layout.re_cls_bytes, alignof(ReClass));
-    }
-    i32* offset_pool = (plan.sum_inline_lits > 0) ? arena_alloc(&arena, (size_t)plan.sum_inline_lits * sizeof(i32), alignof(i32)) : NULL;
-    FisktaRange* clause_ranges = (plan.sum_take_ops > 0) ? arena_alloc(&arena, (size_t)plan.sum_take_ops * sizeof(FisktaRange), alignof(FisktaRange)) : NULL;
-    LabelWrite* clause_labels = (plan.sum_label_ops > 0) ? arena_alloc(&arena, (size_t)plan.sum_label_ops * sizeof(LabelWrite), alignof(LabelWrite)) : NULL;
-    char* clause_inline = (plan.sum_inline_lits > 0) ? arena_alloc(&arena, (size_t)plan.sum_inline_lits * FISKTA_MAX_INLINE_LIT, alignof(char)) : NULL;
-
-    if (!search_buf || !clauses_buf || !ops_buf
-        || (layout.has_regex && (!re_curr_thr || !re_next_thr || !seen_curr || !seen_next
-               || !re_progs || !re_ins || !re_cls))
-        || !str_pool
-        || (plan.sum_take_ops > 0 && !clause_ranges)
-        || (plan.sum_label_ops > 0 && !clause_labels)
-        || (plan.sum_inline_lits > 0 && !clause_inline)
-        || (plan.sum_inline_lits > 0 && !offset_pool)) {
-        error_set(FISKTA_E_OOM, -1, "arena carve (provided arena too small?)");
+    ArenaSlices sl;
+    if (!carve_arena(&arena, &layout, &sl)) {
+        size_t need = 0;
+        if (arena_bytes_for_layout(&layout, &need)) {
+            error_set(FISKTA_E_OOM, -1, "arena too small: need %zu bytes, got %zu", need, arena_size);
+        } else {
+            error_set(FISKTA_E_OOM, -1, "arena size overflow");
+        }
         return FISKTA_EXIT_RESOURCE;
     }
+    unsigned char* search_buf = sl.search_buf;
+    FisktaClause* clauses_buf = sl.clauses;
+    FisktaOp* ops_buf = sl.ops;
+    char* str_pool = sl.str_pool;
+    ReThread* re_curr_thr = sl.re_curr_thr;
+    ReThread* re_next_thr = sl.re_next_thr;
+    unsigned char* seen_curr = sl.seen_curr;
+    unsigned char* seen_next = sl.seen_next;
+    FisktaReProg* re_progs = sl.re_progs;
+    ReInst* re_ins = sl.re_ins;
+    ReClass* re_cls = sl.re_cls;
+    i32* offset_pool = sl.offset_pool;
+    FisktaRange* clause_ranges = sl.clause_ranges;
+    LabelWrite* clause_labels = sl.clause_labels;
+    char* clause_inline = sl.clause_inline;
 
     /**************************************************
-     * PHASE 5: BUILD PROGRAM (SAME AS BUILD_PROGRAM) *
+     * PHASE 4: BUILD PROGRAM                        *
      **************************************************/
     e = parse_build(token_count, tokens, NULL, prog_out, &path,
         clauses_buf, (size_t)plan.clause_count,

@@ -107,13 +107,26 @@ test_location: tools/test_location.c $(SRCS_LIB)
 test_regex_vm: tools/test_regex_vm.c $(SRCS_LIB)
 	$(CC) $(CFLAGS_OPT) -Isrc $^ -o $@
 
-test: fiskta test_location test_regex_vm
+# Heap-free requirements/build check. Needs GNU ld's --wrap, so Linux only.
+test_no_malloc: tools/test_no_malloc.c $(SRCS_LIB)
+	$(CC) $(CFLAGS_OPT) -Isrc $^ -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc -o $@
+
+ifeq ($(UNAME_S),Linux)
+TEST_NO_MALLOC := test_no_malloc
+endif
+
+test: fiskta test_location test_regex_vm $(TEST_NO_MALLOC)
 	@echo "== Location Tests =="
 	./test_location --quiet
 	@echo ""
 	@echo "== Regex VM Tests =="
 	./test_regex_vm --quiet
 	@echo ""
+ifeq ($(UNAME_S),Linux)
+	@echo "== No-malloc Tests =="
+	./test_no_malloc --quiet
+	@echo ""
+endif
 	@echo "== CLI/Integration Tests =="
 	python3 tools/test.py --exe ./fiskta --quiet
 
@@ -127,5 +140,5 @@ fuzz-api: fiskta_api_contract_runner
 	python3 tools/fuzz_api_contract.py --runner-path ./fiskta_api_contract_runner --cases 100
 
 clean:
-	rm -f fiskta fiskta_library_wrapper fiskta_api_contract_runner test_location test_regex_vm $(OBJS_LIB)
+	rm -f fiskta fiskta_library_wrapper fiskta_api_contract_runner test_location test_regex_vm test_no_malloc $(OBJS_LIB)
 	rm -rf dist/
