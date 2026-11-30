@@ -18,33 +18,67 @@
  * BOYER-MOORE-HORSPOOL SEARCH *
  *******************************/
 
-// Internal helper: BMH search in memory buffer
-static enum FisktaErr bmh_search_forward(const unsigned char* text, size_t text_len,
-    const unsigned char* needle, size_t nlen, i64* ms, i64* me)
+// Bad-character shift table for a forward scan (keyed by the window's last byte).
+static void bmh_build_forward(const unsigned char* needle, size_t nlen, size_t shift[256])
 {
-    if (nlen == 0 || nlen > text_len) {
-        return FISKTA_E_NO_MATCH;
-    }
-
-    size_t shift[256];
     for (size_t i = 0; i < 256; ++i) {
         shift[i] = nlen;
     }
     for (size_t i = 0; i + 1 < nlen; ++i) {
         shift[needle[i]] = nlen - 1 - i;
     }
+}
 
+// Mirror table for a backward scan (keyed by the window's first byte).
+static void bmh_build_backward(const unsigned char* needle, size_t nlen, size_t shift[256])
+{
+    for (size_t i = 0; i < 256; ++i) {
+        shift[i] = nlen;
+    }
+    for (size_t i = nlen - 1; i > 0; --i) {
+        shift[needle[i]] = i;
+    }
+}
+
+// Leftmost occurrence of needle in text.
+static bool bmh_find_first(const unsigned char* text, size_t text_len,
+    const unsigned char* needle, size_t nlen, const size_t shift[256], size_t* pos_out)
+{
+    if (nlen == 0 || nlen > text_len) {
+        return false;
+    }
     size_t pos = 0;
     while (pos <= text_len - nlen) {
         unsigned char last = text[pos + nlen - 1];
         if (last == needle[nlen - 1] && memcmp(text + pos, needle, nlen) == 0) {
-            *ms = (i64)pos;
-            *me = (i64)(pos + nlen);
-            return FISKTA_E_OK;
+            *pos_out = pos;
+            return true;
         }
         pos += shift[last];
     }
-    return FISKTA_E_NO_MATCH;
+    return false;
+}
+
+// Rightmost occurrence of needle in text.
+static bool bmh_find_last(const unsigned char* text, size_t text_len,
+    const unsigned char* needle, size_t nlen, const size_t shift[256], size_t* pos_out)
+{
+    if (nlen == 0 || nlen > text_len) {
+        return false;
+    }
+    size_t pos = text_len - nlen;
+    for (;;) {
+        unsigned char first = text[pos];
+        if (first == needle[0] && memcmp(text + pos, needle, nlen) == 0) {
+            *pos_out = pos;
+            return true;
+        }
+        size_t step = shift[first];
+        if (pos < step) {
+            return false;
+        }
+        pos -= step;
+    }
 }
 
 /*****************
@@ -63,16 +97,20 @@ enum FisktaErr literal_search_window(File* io, i64 win_lo, i64 win_hi,
     win_lo = clamp64(win_lo, 0, io->size);
     win_hi = clamp64(win_hi, 0, io->size);
 
-    if (win_lo >= win_hi) {
+    if (win_lo >= win_hi || (i64)nlen > win_hi - win_lo) {
         return FISKTA_E_NO_MATCH;
     }
 
+    // Overlap between consecutive blocks so boundary-spanning matches are seen
+    size_t overlap = nlen - 1;
+    if (overlap >= io->buf_cap) {
+        overlap = io->buf_cap - 1;
+    }
+
+    size_t shift[256];
+
     if (dir == DIR_FWD) {
-        // Forward search: chunked scan with overlap
-        size_t overlap = nlen > 0 ? nlen - 1 : 0;
-        if (overlap >= io->buf_cap) {
-            overlap = io->buf_cap - 1;
-        }
+        bmh_build_forward(needle, nlen, shift);
 
         i64 pos = win_lo;
         while (pos < win_hi) {
@@ -91,12 +129,10 @@ enum FisktaErr literal_search_window(File* io, i64 win_lo, i64 win_hi,
                 break;
             }
 
-            i64 local_ms;
-            i64 local_me;
-            enum FisktaErr err = bmh_search_forward(io->buf, n, needle, nlen, &local_ms, &local_me);
-            if (err == FISKTA_E_OK) {
-                *ms = block_lo + local_ms;
-                *me = block_lo + local_me;
+            size_t local;
+            if (bmh_find_first(io->buf, n, needle, nlen, shift, &local)) {
+                *ms = block_lo + (i64)local;
+                *me = *ms + (i64)nlen;
                 return FISKTA_E_OK;
             }
 
@@ -111,31 +147,24 @@ enum FisktaErr literal_search_window(File* io, i64 win_lo, i64 win_hi,
         return FISKTA_E_NO_MATCH;
     }
 
-    // Backward search: scan blocks backwards
-    i64 best_ms = -1;
-    i64 best_me = -1;
+    // Backward: scan blocks from the right. Every match in a block starts after
+    // every match seen only in blocks further left, so the first block with a
+    // match holds the rightmost match and we can stop there.
+    bmh_build_backward(needle, nlen, shift);
 
-    // Calculate overlap (enough to catch boundary-spanning matches)
-    size_t overlap = nlen > 0 ? nlen - 1 : 0;
-    if (overlap >= io->buf_cap) {
-        overlap = io->buf_cap - 1;
+    i64 block_len = (i64)BK_BLK;
+    if (block_len > (i64)io->buf_cap) {
+        block_len = (i64)io->buf_cap;
     }
-
-    // Scan backwards in blocks
-    for (i64 pos = win_hi; pos > win_lo; pos -= (i64)(BK_BLK - overlap)) {
+    for (i64 pos = win_hi; pos > win_lo; pos -= (block_len - (i64)overlap)) {
         i64 block_hi = pos;
-        i64 block_lo = block_hi - BK_BLK;
+        i64 block_lo = block_hi - block_len;
         if (block_lo < win_lo) {
             block_lo = win_lo;
         }
 
-        i64 block_size = block_hi - block_lo;
-        if (block_size <= 0) {
-            break;
-        }
-
         size_t n;
-        enum FisktaErr read_err = io_read_at(io, block_lo, io->buf, (size_t)block_size, &n);
+        enum FisktaErr read_err = io_read_at(io, block_lo, io->buf, (size_t)(block_hi - block_lo), &n);
         if (read_err != FISKTA_E_OK) {
             return read_err;
         }
@@ -143,37 +172,16 @@ enum FisktaErr literal_search_window(File* io, i64 win_lo, i64 win_hi,
             break;
         }
 
-        // Find all matches in this block
-        i64 search_pos = 0;
-        while (search_pos < (i64)n) {
-            i64 local_ms;
-            i64 local_me;
-            enum FisktaErr err = bmh_search_forward(io->buf + search_pos, (size_t)((i64)n - search_pos),
-                needle, nlen, &local_ms, &local_me);
-            if (err != FISKTA_E_OK) {
-                break;
-            }
-
-            i64 global_ms = block_lo + search_pos + local_ms;
-            i64 global_me = block_lo + search_pos + local_me;
-
-            // Check if match is within our window
-            if (global_ms >= win_lo && global_me <= win_hi) {
-                // Keep the rightmost match (largest ms)
-                if (global_ms > best_ms) {
-                    best_ms = global_ms;
-                    best_me = global_me;
-                }
-            }
-
-            search_pos += local_ms + 1; // Move past this match
+        size_t local;
+        if (bmh_find_last(io->buf, n, needle, nlen, shift, &local)) {
+            *ms = block_lo + (i64)local;
+            *me = *ms + (i64)nlen;
+            return FISKTA_E_OK;
         }
-    }
 
-    if (best_ms >= 0) {
-        *ms = best_ms;
-        *me = best_me;
-        return FISKTA_E_OK;
+        if (block_lo == win_lo) {
+            break;
+        }
     }
 
     return FISKTA_E_NO_MATCH;

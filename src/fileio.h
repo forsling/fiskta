@@ -112,7 +112,6 @@ enum FisktaErr io_open_buffer(File* io, const unsigned char* data, size_t len,
     unsigned char* search_buf, size_t search_buf_cap);
 void io_close(File* io);
 void io_reset_full(File* io);
-enum FisktaErr io_emit(File* io, i64 start, i64 end, FILE* out);
 
 // Helper to read from a specific offset (abstracts disk vs memory)
 enum FisktaErr io_read_at(File* io, i64 offset, unsigned char* dest, size_t requested, size_t* actual_out);

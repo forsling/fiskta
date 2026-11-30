@@ -223,40 +223,6 @@ enum FisktaErr io_read_at(File* io, i64 offset, unsigned char* dest, size_t requ
     }
 }
 
-enum FisktaErr io_emit(File* io, i64 start, i64 end, FILE* out)
-{
-    if (start >= end) {
-        return FISKTA_E_OK;
-    }
-    if (start < 0 || end > io->size) {
-        return FISKTA_E_IO;
-    }
-
-    i64 offset = start;
-    i64 remaining = end - start;
-    while (remaining > 0) {
-        size_t chunk_size = (remaining > (i64)io->buf_cap) ? io->buf_cap : (size_t)remaining;
-        size_t n;
-        enum FisktaErr err = io_read_at(io, offset, io->buf, chunk_size, &n);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-        if (n == 0) {
-            break;
-        }
-
-        size_t written = fwrite(io->buf, 1, n, out);
-        if (written != n) {
-            return FISKTA_E_IO;
-        }
-
-        offset += (i64)n;
-        remaining -= (i64)n;
-    }
-
-    return FISKTA_E_OK;
-}
-
 /*******************
  * LINE NAVIGATION *
  *******************/
@@ -283,78 +249,133 @@ static inline i32 utf8_len_from_lead_byte(unsigned char b)
 // Forward declaration for internal helper
 static enum FisktaErr get_line_block(File* io, i64 pos, LineBlockIdx** out);
 
-enum FisktaErr io_line_start(File* io, i64 pos, i64* out)
+// Find the n-th LF (n >= 1) at index >= from, scanning forward.
+// Uses the per-subchunk LF counts to skip subchunks without reading them.
+static enum FisktaErr find_nth_lf_forward(File* io, i64 from, u64 n, bool* found, i64* lf_pos)
 {
-    if (pos <= 0) {
-        *out = 0;
-        return FISKTA_E_OK;
-    }
-
-    // Use line index for fast reverse block jumping
-    i64 cur_pos = pos - 1; // We want the previous LF before or at pos-1
-    while (cur_pos >= 0) {
+    *found = false;
+    i64 pos = from < 0 ? 0 : from;
+    while (pos < io->size) {
         LineBlockIdx* block;
-        enum FisktaErr err = get_line_block(io, cur_pos, &block);
+        enum FisktaErr err = get_line_block(io, pos, &block);
         if (err != FISKTA_E_OK) {
             return err;
         }
-
-        //  If we're before this block, move to previous block
-        if (cur_pos < block->block_lo) {
-            cur_pos = block->block_lo - 1;
+        if (pos >= block->block_hi) {
+            pos = block->block_hi;
             continue;
         }
 
-        // Find subchunk and offset within subchunk
-        i64 sub_offset = cur_pos - block->block_lo;
-        i32 sub_idx = (i32)(sub_offset / IDX_SUB);
+        i32 sub_idx = (i32)((pos - block->block_lo) / IDX_SUB);
         i64 sub_start = block->block_lo + (i64)sub_idx * IDX_SUB;
         i64 sub_end = sub_start + IDX_SUB;
         if (sub_end > block->block_hi) {
             sub_end = block->block_hi;
         }
+        u64 cnt = block->lf_counts[sub_idx];
 
-        // Fast skip: if this subchunk has no LFs and we're at its end, skip it
-        if (block->lf_counts[sub_idx] == 0 && cur_pos == sub_end - 1) {
-            cur_pos = sub_start - 1;
+        // Whole subchunk (or no LFs at all) that cannot contain the target: skip.
+        if (cnt == 0 || (pos == sub_start && cnt < n)) {
+            n -= (pos == sub_start) ? cnt : 0;
+            pos = sub_end;
             continue;
         }
 
-        // Check if previous subchunks in this block have any LFs
-        i32 previous_lfs = 0;
-        for (i32 s = 0; s <= sub_idx; ++s) {
-            previous_lfs += block->lf_counts[s];
+        size_t got;
+        err = io_read_at(io, pos, io->buf, (size_t)(sub_end - pos), &got);
+        if (err != FISKTA_E_OK) {
+            return err;
         }
-        if (previous_lfs == 0) {
-            cur_pos = block->block_lo - 1;
-            continue;
+        if (got == 0) {
+            break;
         }
-
-        // Scan this subchunk for the last LF
-        size_t n;
-        enum FisktaErr read_err = io_read_at(io, sub_start, io->buf, (size_t)(sub_end - sub_start), &n);
-        if (read_err != FISKTA_E_OK) {
-            return read_err;
-        }
-
-        i64 scan_end = cur_pos - sub_start;
-        for (i64 i = scan_end; i >= 0; --i) {
-            if (io->buf[i] == '\n') {
-                *out = sub_start + i + 1;
+        const unsigned char* p = io->buf;
+        const unsigned char* end = io->buf + got;
+        while (p < end && (p = memchr(p, '\n', (size_t)(end - p))) != NULL) {
+            if (--n == 0) {
+                *found = true;
+                *lf_pos = pos + (i64)(p - io->buf);
                 return FISKTA_E_OK;
             }
+            p++;
+        }
+        pos += (i64)got;
+    }
+    return FISKTA_E_OK;
+}
+
+// Find the n-th LF (n >= 1) at index <= upto, scanning backward.
+static enum FisktaErr find_nth_lf_backward(File* io, i64 upto, u64 n, bool* found, i64* lf_pos)
+{
+    *found = false;
+    if (upto >= io->size) {
+        upto = io->size - 1;
+    }
+    i64 pos = upto; // inclusive
+    while (pos >= 0) {
+        LineBlockIdx* block;
+        enum FisktaErr err = get_line_block(io, pos, &block);
+        if (err != FISKTA_E_OK) {
+            return err;
+        }
+        if (pos < block->block_lo) {
+            pos = block->block_lo - 1;
+            continue;
         }
 
-        // No LF found in this subchunk, move to previous
-        cur_pos = sub_start - 1;
-    }
+        i32 sub_idx = (i32)((pos - block->block_lo) / IDX_SUB);
+        i64 sub_start = block->block_lo + (i64)sub_idx * IDX_SUB;
+        i64 sub_end = sub_start + IDX_SUB;
+        if (sub_end > block->block_hi) {
+            sub_end = block->block_hi;
+        }
+        u64 cnt = block->lf_counts[sub_idx];
 
-    *out = 0;
+        if (cnt == 0 || (pos == sub_end - 1 && cnt < n)) {
+            n -= (pos == sub_end - 1) ? cnt : 0;
+            pos = sub_start - 1;
+            continue;
+        }
+
+        size_t got;
+        err = io_read_at(io, sub_start, io->buf, (size_t)(pos + 1 - sub_start), &got);
+        if (err != FISKTA_E_OK) {
+            return err;
+        }
+        for (size_t i = got; i > 0; --i) {
+            if (io->buf[i - 1] == '\n') {
+                if (--n == 0) {
+                    *found = true;
+                    *lf_pos = sub_start + (i64)(i - 1);
+                    return FISKTA_E_OK;
+                }
+            }
+        }
+        pos = sub_start - 1;
+    }
+    return FISKTA_E_OK;
+}
+
+enum FisktaErr io_line_start(File* io, i64 pos, i64* out)
+{
+    // Start of the line containing byte pos-1: just past the last LF before pos.
+    if (pos <= 0) {
+        *out = 0;
+        return FISKTA_E_OK;
+    }
+    bool found;
+    i64 lf;
+    enum FisktaErr err = find_nth_lf_backward(io, pos - 1, 1, &found, &lf);
+    if (err != FISKTA_E_OK) {
+        return err;
+    }
+    *out = found ? lf + 1 : 0;
     return FISKTA_E_OK;
 }
 
 enum FisktaErr io_line_end(File* io, i64 pos, i64* out)
 {
+    // Just past the first LF at or after pos, or EOF.
     if (pos < 0) {
         *out = 0;
         return FISKTA_E_OK;
@@ -363,67 +384,13 @@ enum FisktaErr io_line_end(File* io, i64 pos, i64* out)
         *out = io->size;
         return FISKTA_E_OK;
     }
-
-    // Use line index for fast block jumping
-    i64 cur_pos = pos;
-    while (cur_pos < io->size) {
-        LineBlockIdx* block;
-        enum FisktaErr err = get_line_block(io, cur_pos, &block);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-
-        // If we're at the end of this block, move to next block
-        if (cur_pos >= block->block_hi) {
-            cur_pos = block->block_hi;
-            continue;
-        }
-
-        // Find subchunk and offset within subchunk
-        i64 sub_offset = cur_pos - block->block_lo;
-        i32 sub_idx = (i32)(sub_offset / IDX_SUB);
-        i64 sub_start = block->block_lo + (i64)sub_idx * IDX_SUB;
-        i64 sub_end = sub_start + IDX_SUB;
-        if (sub_end > block->block_hi) {
-            sub_end = block->block_hi;
-        }
-
-        // Fast skip: if this subchunk has no LFs and we're at its start, skip it
-        if (block->lf_counts[sub_idx] == 0 && cur_pos == sub_start) {
-            cur_pos = sub_end;
-            continue;
-        }
-
-        // Check if remaining subchunks in this block have any LFs
-        i32 remaining_lfs = 0;
-        for (i32 s = sub_idx; s < block->sub_count; ++s) {
-            remaining_lfs += block->lf_counts[s];
-        }
-        if (remaining_lfs == 0) {
-            cur_pos = block->block_hi;
-            continue;
-        }
-
-        // Scan this subchunk for the first LF
-        size_t n;
-        enum FisktaErr read_err = io_read_at(io, sub_start, io->buf, (size_t)(sub_end - sub_start), &n);
-        if (read_err != FISKTA_E_OK) {
-            return read_err;
-        }
-
-        i64 scan_start = cur_pos - sub_start;
-        for (size_t i = (size_t)scan_start; i < n; ++i) {
-            if (io->buf[i] == '\n') {
-                *out = sub_start + (i64)i + 1;
-                return FISKTA_E_OK;
-            }
-        }
-
-        // No LF found in this subchunk, move to next
-        cur_pos = sub_end;
+    bool found;
+    i64 lf;
+    enum FisktaErr err = find_nth_lf_forward(io, pos, 1, &found, &lf);
+    if (err != FISKTA_E_OK) {
+        return err;
     }
-
-    *out = io->size;
+    *out = found ? lf + 1 : io->size;
     return FISKTA_E_OK;
 }
 
@@ -433,47 +400,95 @@ enum FisktaErr io_step_lines(File* io, i64 start_line_start, i64 delta, i64* out
         return FISKTA_E_LOC_RESOLVE;
     }
 
-    i64 current = start_line_start;
-
-    if (delta > 0) {
-        // Move forward by delta lines
-        for (i64 i = 0; i < delta; i++) {
-            i64 line_end;
-            enum FisktaErr err = io_line_end(io, current, &line_end);
-            if (err != FISKTA_E_OK) {
-                return err;
-            }
-
-            if (line_end >= io->size) {
-                *out_line_start = io->size;
-                return FISKTA_E_OK;
-            }
-            current = line_end;
-        }
-    } else if (delta < 0) {
-        // Move backward — count up from delta to avoid negating INT64_MIN
-        for (i64 i = delta; i < 0; i++) {
-            if (current == 0) {
-                *out_line_start = 0;
-                return FISKTA_E_OK;
-            }
-
-            i64 line_start;
-            enum FisktaErr err = io_line_start(io, current - 1, &line_start);
-            if (err != FISKTA_E_OK) {
-                return err;
-            }
-            current = line_start;
-        }
+    if (delta == 0) {
+        *out_line_start = start_line_start;
+        return FISKTA_E_OK;
     }
 
-    *out_line_start = current;
+    bool found = false;
+    i64 lf = 0;
+
+    if (delta > 0) {
+        // Each forward step moves just past the next LF at or after the
+        // current position, so delta steps land after the delta-th such LF
+        // (or at EOF if there are fewer).
+        enum FisktaErr err = find_nth_lf_forward(io, start_line_start, (u64)delta, &found, &lf);
+        if (err != FISKTA_E_OK) {
+            return err;
+        }
+        *out_line_start = found ? lf + 1 : io->size;
+        return FISKTA_E_OK;
+    }
+
+    // Each backward step moves to the start of the line containing pos-1,
+    // i.e. just past the LF preceding it. |delta| steps land after the
+    // |delta|-th LF at index <= start-2 (or at BOF if there are fewer).
+    // Magnitude computed without negating INT64_MIN.
+    u64 n = (u64)(-(delta + 1)) + 1;
+    if (start_line_start < 2) {
+        *out_line_start = 0;
+        return FISKTA_E_OK;
+    }
+    enum FisktaErr err = find_nth_lf_backward(io, start_line_start - 2, n, &found, &lf);
+    if (err != FISKTA_E_OK) {
+        return err;
+    }
+    *out_line_start = found ? lf + 1 : 0;
     return FISKTA_E_OK;
 }
 
 /******************************
  * UTF-8 CHARACTER NAVIGATION *
  ******************************/
+
+// Window size for buffered character stepping.
+#define CHAR_STEP_CHUNK ((size_t)64 * 1024)
+
+// Core of io_prev_char_start(). `before` points just past the bytes
+// [lo, pos), with lo = max(pos - 4, 0); `avail` is how many of those bytes are
+// present (normally pos - lo). Requires 0 < pos < size.
+static i64 prev_char_start_core(const unsigned char* before, i64 avail, i64 lo, i64 pos, i64 size)
+{
+    if (avail <= 0) {
+        return pos;
+    }
+    // Scan backward from pos-1 toward lo to find a non-continuation byte
+    for (i64 k = 1; k <= avail; ++k) {
+        unsigned char b = before[-k];
+        if (!utf8_is_cont_byte(b)) {
+            // Validate forward length; if malformed, treat that byte as a single-char
+            i32 len = utf8_len_from_lead_byte(b);
+            i64 start = pos - k;
+            if (len == 0 || start + len > size) {
+                return start;
+            }
+            // If the character we found ends exactly at 'pos' and there's more data,
+            // the cursor is already on a character boundary; keep it there.
+            if (start + len == pos && pos < size) {
+                return pos;
+            }
+            return start;
+        }
+    }
+    // All were continuation bytes; treat lo as boundary (permissive)
+    return lo ? lo : pos;
+}
+
+// Length in bytes of the character starting at b[0], given `avail` bytes
+// (1..4, fewer only at EOF). Malformed or truncated sequences count as 1.
+static i64 char_len_core(const unsigned char* b, i64 avail)
+{
+    i32 len = utf8_len_from_lead_byte(b[0]);
+    if (len == 0 || (i64)len > avail) {
+        return 1;
+    }
+    for (i32 j = 1; j < len; j++) {
+        if (!utf8_is_cont_byte(b[j])) {
+            return 1;
+        }
+    }
+    return len;
+}
 
 enum FisktaErr io_prev_char_start(File* io, i64 pos, i64* out)
 {
@@ -491,42 +506,12 @@ enum FisktaErr io_prev_char_start(File* io, i64 pos, i64* out)
     if (lo < 0) {
         lo = 0;
     }
-    i64 hi = pos;
     size_t n;
-    enum FisktaErr err = io_read_at(io, lo, io->buf, (size_t)(hi - lo), &n);
+    enum FisktaErr err = io_read_at(io, lo, io->buf, (size_t)(pos - lo), &n);
     if (err != FISKTA_E_OK) {
         return err;
     }
-
-    i64 rel_end = (i64)n; // number of bytes we have (hi - lo)
-    if (rel_end <= 0) {
-        *out = pos;
-        return FISKTA_E_OK;
-    }
-
-    // Scan backward from pos-1 toward lo to find a non-continuation byte
-    for (i64 k = 1; k <= rel_end; ++k) {
-        unsigned char b = io->buf[rel_end - k];
-        if (!utf8_is_cont_byte(b)) {
-            // Validate forward length; if malformed, treat that byte as a single-char
-            i32 len = utf8_len_from_lead_byte(b);
-            i64 start = hi - k;
-            if (len == 0 || start + len > io->size) {
-                *out = start;
-                return FISKTA_E_OK;
-            }
-            // If the character we found ends exactly at 'pos' and there's more data,
-            // the cursor is already on a character boundary; keep it there.
-            if (start + len == pos && pos < io->size) {
-                *out = pos;
-                return FISKTA_E_OK;
-            }
-            *out = start;
-            return FISKTA_E_OK;
-        }
-    }
-    // All were continuation bytes; treat lo as boundary (permissive)
-    *out = lo ? lo : pos;
+    *out = prev_char_start_core(io->buf + n, (i64)n, lo, pos, io->size);
     return FISKTA_E_OK;
 }
 
@@ -539,51 +524,38 @@ enum FisktaErr io_step_chars(File* io, i64 start, i64 delta, i64* out)
         start = io->size;
     }
 
+    // Bytes [win_lo, win_hi) of the file are held in io->buf.
+    size_t chunk = io->buf_cap < CHAR_STEP_CHUNK ? io->buf_cap : CHAR_STEP_CHUNK;
+    i64 win_lo = 0;
+    i64 win_hi = 0;
     i64 cur = start;
 
     if (delta >= 0) {
-        // forward
         for (i64 i = 0; i < delta; ++i) {
             if (cur >= io->size) {
                 *out = io->size;
                 return FISKTA_E_OK;
             }
-            // Read a small window [cur, cur+4]
-            i64 hi = cur + 4;
-            if (hi > io->size) {
-                hi = io->size;
-            }
-            size_t n;
-            enum FisktaErr err = io_read_at(io, cur, io->buf, (size_t)(hi - cur), &n);
-            if (err != FISKTA_E_OK) {
-                return err;
-            }
-            if (n == 0) {
-                *out = cur;
-                return FISKTA_E_OK;
-            }
-
-            unsigned char b0 = io->buf[0];
-            i32 len = utf8_len_from_lead_byte(b0);
-            if (len == 0) {
-                // malformed lead -> count as 1
-                cur += 1;
-            } else {
-                // ensure we have len bytes and continuations are well-formed; else permissive 1
-                if ((i64)len <= (i64)n) {
-                    bool ok = true;
-                    for (i32 j = 1; j < len; j++) {
-                        if (!utf8_is_cont_byte(io->buf[j])) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    cur += ok ? len : 1;
-                } else {
-                    // truncated at EOF -> accept partial as 1
-                    cur += 1;
+            i64 need_hi = cur + 4 < io->size ? cur + 4 : io->size;
+            if (cur < win_lo || need_hi > win_hi) {
+                i64 len = io->size - cur;
+                if (len > (i64)chunk) {
+                    len = (i64)chunk;
                 }
+                size_t n;
+                enum FisktaErr err = io_read_at(io, cur, io->buf, (size_t)len, &n);
+                if (err != FISKTA_E_OK) {
+                    return err;
+                }
+                if (n == 0) {
+                    *out = cur;
+                    return FISKTA_E_OK;
+                }
+                win_lo = cur;
+                win_hi = cur + (i64)n;
             }
+            i64 avail = (need_hi < win_hi ? need_hi : win_hi) - cur;
+            cur += char_len_core(io->buf + (cur - win_lo), avail);
         }
         *out = cur;
         return FISKTA_E_OK;
@@ -595,13 +567,31 @@ enum FisktaErr io_step_chars(File* io, i64 start, i64 delta, i64* out)
             *out = 0;
             return FISKTA_E_OK;
         }
-        i64 start_char;
-        // snap to the start of the char immediately before cur
-        enum FisktaErr e = io_prev_char_start(io, cur - 1, &start_char);
-        if (e != FISKTA_E_OK) {
-            return e;
+        // Snap to the start of the char immediately before cur, i.e.
+        // io_prev_char_start(cur - 1), served from the window.
+        i64 pos = cur - 1;
+        if (pos <= 0) {
+            cur = 0;
+            continue;
         }
-        cur = start_char;
+        i64 lo = pos - 4 < 0 ? 0 : pos - 4;
+        if (lo < win_lo || pos > win_hi) {
+            i64 rd_lo = pos - (i64)chunk;
+            if (rd_lo < 0) {
+                rd_lo = 0;
+            }
+            size_t n;
+            enum FisktaErr err = io_read_at(io, rd_lo, io->buf, (size_t)(pos - rd_lo), &n);
+            if (err != FISKTA_E_OK) {
+                return err;
+            }
+            if (rd_lo + (i64)n < pos) {
+                return FISKTA_E_IO; // file shrank underneath us
+            }
+            win_lo = rd_lo;
+            win_hi = rd_lo + (i64)n;
+        }
+        cur = prev_char_start_core(io->buf + (pos - win_lo), pos - lo, lo, pos, io->size);
     }
     *out = cur;
     return FISKTA_E_OK;
@@ -649,8 +639,10 @@ static enum FisktaErr get_line_block(File* io, i64 pos, LineBlockIdx** out)
 
     i32 slot = (free_slot >= 0) ? free_slot : lru_slot;
 
-    // 2) (Re)build index in slot
+    // 2) (Re)build index in slot. Invalidate first so a failed read cannot
+    //    leave new counts under the old block key.
     LineBlockIdx* e = &io->line_idx[slot];
+    e->in_use = false;
 
     i32 sub_count = (i32)((block_hi - block_lo + IDX_SUB - 1) / IDX_SUB);
     if (sub_count <= 0) {
@@ -661,33 +653,29 @@ static enum FisktaErr get_line_block(File* io, i64 pos, LineBlockIdx** out)
     }
     e->sub_count = sub_count;
 
-    // compute counts
-    for (i32 s = 0; s < sub_count; ++s) {
-        e->lf_counts[s] = 0;
+    // Read the whole block (IDX_BLOCK <= buf_cap) once, then count LFs per subchunk.
+    for (i32 sc = 0; sc < sub_count; ++sc) {
+        e->lf_counts[sc] = 0;
     }
-
-    i64 pos_cur = block_lo;
-    for (i32 s = 0; s < sub_count; ++s) {
-        i64 sub_lo = pos_cur;
-        i64 sub_hi = sub_lo + IDX_SUB;
-        if (sub_hi > block_hi) {
-            sub_hi = block_hi;
-        }
-
-        size_t n;
-        enum FisktaErr err = io_read_at(io, sub_lo, io->buf, (size_t)(sub_hi - sub_lo), &n);
+    size_t want = (size_t)(block_hi - block_lo);
+    if (want > io->buf_cap) {
+        want = io->buf_cap; // defensive; layout guarantees buf_cap >= IDX_BLOCK
+    }
+    size_t n = 0;
+    if (want > 0) {
+        enum FisktaErr err = io_read_at(io, block_lo, io->buf, want, &n);
         if (err != FISKTA_E_OK) {
             return err;
         }
-
-        unsigned short cnt = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (io->buf[i] == '\n') {
-                cnt++;
-            }
+    }
+    const unsigned char* p = io->buf;
+    const unsigned char* end = io->buf + n;
+    while (p < end && (p = memchr(p, '\n', (size_t)(end - p))) != NULL) {
+        size_t sc = (size_t)(p - io->buf) / IDX_SUB;
+        if (sc < (size_t)sub_count) {
+            e->lf_counts[sc]++;
         }
-        e->lf_counts[s] = cnt;
-        pos_cur = sub_hi;
+        p++;
     }
 
     e->block_lo = block_lo;

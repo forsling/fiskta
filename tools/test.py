@@ -197,6 +197,23 @@ END_SECTION_B
     write(FIX / "commands_at_limit.txt", b"take +2b" + b" " * (16383 - 8))
     write(FIX / "commands_over_limit.txt", b"take +2b" + b" " * (16384 - 8))
 
+    # 25b) Large fixtures that cross internal block boundaries
+    # Backward literal search reads 3 MiB blocks from the right. Plant one match
+    # straddling the first block edge (when searching from EOF) and an earlier
+    # one further left; the straddling one is the rightmost.
+    bk = 3 * 1024 * 1024
+    big = bytearray(b"x" * (bk + 4096))
+    big_size = len(big)
+    edge = big_size - bk - 3
+    big[edge:edge + 6] = b"NEEDLE"
+    big[100:106] = b"NEEDLE"
+    write(FIX / "bk-boundary.bin", bytes(big))
+    # 1500 lines of 1000 bytes: line index blocks are 512 KiB
+    write(FIX / "many-lines.txt", (b"y" * 999 + b"\n") * 1500)
+    # 70000 two-byte chars (140000 bytes): char stepping uses 64 KiB windows,
+    # so some chars straddle a window edge
+    write(FIX / "many-2byte-chars.txt", "\u00e9".encode() * 70000)
+
     # 26) binary-patterns.bin - File with various binary patterns for find:bin tests
     bin_patterns = bytearray()
     # PNG header
@@ -898,6 +915,39 @@ def tests():
         dict(id="label-117-inline-offset-overflow",
              tokens=["skip","to","cursor+99999999999999999999b"], input_file="overlap.txt",
              expect=dict(stdout="", exit=PARSE_EXIT)),
+
+        # ---------- Navigation across internal block boundaries ----------
+        dict(id="nav-001-backward-find-straddles-block-edge",
+             tokens=["skip","to","EOF","find","to","BOF","NEEDLE","print",r"\c"], input_file="bk-boundary.bin",
+             expect=dict(stdout="4093", exit=0)),
+
+        dict(id="nav-002-backward-find-earlier-match",
+             tokens=["skip","4093b","find","to","BOF","NEEDLE","print",r"\c"], input_file="bk-boundary.bin",
+             expect=dict(stdout="100", exit=0)),
+
+        dict(id="nav-003-forward-lines-across-index-blocks",
+             tokens=["skip","1200l","print",r"\c"], input_file="many-lines.txt",
+             expect=dict(stdout="1200000", exit=0)),
+
+        dict(id="nav-004-backward-lines-across-index-blocks",
+             tokens=["skip","to","EOF","skip","-700l","print",r"\c"], input_file="many-lines.txt",
+             expect=dict(stdout="800000", exit=0)),
+
+        dict(id="nav-005-lines-past-eof-clamp",
+             tokens=["skip","1499l","skip","5l","print",r"\c"], input_file="many-lines.txt",
+             expect=dict(stdout="1500000", exit=0)),
+
+        dict(id="nav-006-forward-chars-across-window",
+             tokens=["skip","40000c","print",r"\c"], input_file="many-2byte-chars.txt",
+             expect=dict(stdout="80000", exit=0)),
+
+        dict(id="nav-007-backward-chars-across-window",
+             tokens=["skip","to","EOF","skip","-40000c","print",r"\c"], input_file="many-2byte-chars.txt",
+             expect=dict(stdout="60000", exit=0)),
+
+        dict(id="nav-008-take-to-line-end-in-large-file",
+             tokens=["skip","1000l","skip","5b","take","to","line-end","print",r"\c"], input_file="many-lines.txt",
+             expect=dict(stdout="y" * 994 + "\n" + "1001000", exit=0)),
 
         # ---------- Line semantics comprehensive tests ----------
         dict(id="line-101-forward-from-middle",
