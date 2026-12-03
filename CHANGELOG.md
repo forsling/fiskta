@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Navigation
+
+- `skip to` now stops at the active view edge when a valid offset overshoots.
+  A clause such as `skip to EOF+1b OR print "short"` now succeeds at EOF and
+  skips the fallback inside a narrowed view.
+- Referencing a label outside the view fails the clause, even when adding its
+  offset would reach the view. Use `clear view` before jumping to a hidden label.
+- Line and character movement treats view edges like the ends of a standalone
+  input. UTF-8 fragments at either edge count as individual bytes in both
+  directions, including when a character is truncated at physical EOF.
+
 ### Library API
 
 - `FisktaRuntimeBuffers` layout changed: the seven flat regex fields (thread

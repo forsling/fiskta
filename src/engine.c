@@ -279,20 +279,20 @@ static enum FisktaErr find_bytes_op(
     const FisktaView* c_view)
 {
 
-    i64 win_lo;
-    i64 win_hi;
+    IoStep bound;
 
     // Handle both FISKTA_OP_FIND and FISKTA_OP_FIND_BIN (same structure, different union field names)
     const FisktaLocExpr* to_loc = (op->kind == FISKTA_OP_FIND_BIN) ? &op->u.find_bin.to : &op->u.find.to;
     const FisktaString* needle = (op->kind == FISKTA_OP_FIND_BIN) ? &op->u.find_bin.needle : &op->u.find.needle;
     LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
 
-    enum FisktaErr err = resolve_location(to_loc, io, &loc_ctx, CLAMP_VIEW, &win_hi);
+    enum FisktaErr err = resolve_location(to_loc, io, &loc_ctx, &bound);
     if (err != FISKTA_E_OK) {
         return err;
     }
 
-    win_lo = view_clamp(c_view, io, *c_cursor);
+    i64 win_hi = bound.pos;
+    i64 win_lo = view_clamp(c_view, io, *c_cursor);
 
     // Determine direction and adjust window
     enum Dir dir = DIR_FWD;
@@ -330,16 +330,16 @@ static enum FisktaErr find_regex_op(
     i32 label_count,
     const FisktaView* c_view)
 {
-    i64 win_lo;
-    i64 win_hi;
+    IoStep bound;
     LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
 
-    enum FisktaErr err = resolve_location(&op->u.find_re.to, io, &loc_ctx, CLAMP_VIEW, &win_hi);
+    enum FisktaErr err = resolve_location(&op->u.find_re.to, io, &loc_ctx, &bound);
     if (err != FISKTA_E_OK) {
         return err;
     }
 
-    win_lo = view_clamp(c_view, io, *c_cursor);
+    i64 win_hi = bound.pos;
+    i64 win_lo = view_clamp(c_view, io, *c_cursor);
 
     // Determine direction and adjust window
     enum Dir dir = DIR_FWD;
@@ -374,62 +374,23 @@ static enum FisktaErr skip_op(
     i32 label_count,
     const FisktaView* c_view)
 {
+    IoStep step;
+    enum FisktaErr err;
     if (op->u.skip.is_location) {
-        // skip to <location>
         LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
-        enum FisktaErr err = resolve_location(&op->u.skip.to_location.to, io, &loc_ctx, CLAMP_NONE, c_cursor);
-        if (err != FISKTA_E_OK) {
-            return err;
+        err = resolve_location(&op->u.skip.to_location.to, io, &loc_ctx, &step);
+    } else {
+        FisktaUnit unit = op->u.skip.by_offset.unit;
+        i64 start;
+        err = io_unit_start(io, c_view, *c_cursor, unit, &start);
+        if (err == FISKTA_E_OK) {
+            err = io_step(io, c_view, start, unit, op->u.skip.by_offset.offset, &step);
         }
-
-        // Check if target is outside view bounds
-        // Note: cursor positions range [lo, hi] while view data is [lo, hi)
-        // Cursor at hi is valid (points after last byte, like EOF)
-        if (c_view->active && (*c_cursor < c_view->lo || *c_cursor > c_view->hi)) {
-            error_set(FISKTA_E_LOC_RESOLVE, -1, "skip to: target location (%lld) outside view bounds [%lld, %lld]",
-                (long long)*c_cursor, (long long)c_view->lo, (long long)c_view->hi);
-            return FISKTA_E_LOC_RESOLVE;
-        }
-
-        *c_cursor = clamp64(*c_cursor, 0, io_size(io));
-        return FISKTA_E_OK;
     }
-
-    // skip <offset><unit>
-    if (op->u.skip.by_offset.unit == FISKTA_UNIT_BYTES) {
-        i64 cur = view_clamp(c_view, io, *c_cursor);
-        apply_delta_with_clamp(&cur, op->u.skip.by_offset.offset, c_view, io, CLAMP_VIEW);
-        *c_cursor = cur;
-    } else if (op->u.skip.by_offset.unit == FISKTA_UNIT_LINES) {
-        i64 current_line_start;
-        enum FisktaErr err = io_line_start(io, *c_cursor, &current_line_start);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-
-        // Pin to view bounds
-        if (current_line_start < view_bof(c_view)) {
-            current_line_start = view_bof(c_view);
-        }
-
-        err = io_step_lines(io, current_line_start, op->u.skip.by_offset.offset, c_cursor);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-        *c_cursor = view_clamp(c_view, io, *c_cursor);
-    } else { // FISKTA_UNIT_CHARS
-        i64 char_start;
-        enum FisktaErr err = io_prev_char_start(io, *c_cursor, &char_start);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-        err = io_step_chars(io, char_start, op->u.skip.by_offset.offset, c_cursor);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-        *c_cursor = view_clamp(c_view, io, *c_cursor);
+    if (err == FISKTA_E_OK) {
+        *c_cursor = step.pos;
     }
-    return FISKTA_E_OK;
+    return err;
 }
 
 static enum FisktaErr viewset_op(
@@ -442,20 +403,20 @@ static enum FisktaErr viewset_op(
     i32 label_count,
     FisktaView* c_view)
 {
-    i64 a;
-    i64 b;
+    IoStep a;
+    IoStep b;
     LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
-    enum FisktaErr err = resolve_location(&op->u.view.a, io, &loc_ctx, CLAMP_VIEW, &a);
+    enum FisktaErr err = resolve_location(&op->u.view.a, io, &loc_ctx, &a);
     if (err != FISKTA_E_OK) {
         return err;
     }
-    err = resolve_location(&op->u.view.b, io, &loc_ctx, CLAMP_VIEW, &b);
+    err = resolve_location(&op->u.view.b, io, &loc_ctx, &b);
     if (err != FISKTA_E_OK) {
         return err;
     }
 
-    i64 lo = a < b ? a : b;
-    i64 hi = a < b ? b : a;
+    i64 lo = a.pos < b.pos ? a.pos : b.pos;
+    i64 hi = a.pos < b.pos ? b.pos : a.pos;
 
     // Stage view activation
     c_view->active = true;
@@ -482,71 +443,19 @@ static enum FisktaErr take_len_op(
     const FisktaView* c_view)
 {
 
-    i64 start;
-    i64 end;
-
-    if (op->u.take_len.unit == FISKTA_UNIT_BYTES) {
-        if (op->u.take_len.offset > 0) {
-            start = view_clamp(c_view, io, *c_cursor);
-            end = start;
-            apply_delta_with_clamp(&end, op->u.take_len.offset, c_view, io, CLAMP_VIEW);
-        } else {
-            end = view_clamp(c_view, io, *c_cursor);
-            start = end;
-            apply_delta_with_clamp(&start, op->u.take_len.offset, c_view, io, CLAMP_VIEW);
-            start = clamp64(start, view_bof(c_view), end);
-        }
-    } else if (op->u.take_len.unit == FISKTA_UNIT_LINES) {
-        // Take by lines
-        i64 line_start;
-        enum FisktaErr err = io_line_start(io, *c_cursor, &line_start);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-
-        // Pin to view bounds
-        if (line_start < view_bof(c_view)) {
-            line_start = view_bof(c_view);
-        }
-
-        if (op->u.take_len.offset > 0) {
-            start = line_start;
-            err = io_step_lines(io, line_start, op->u.take_len.offset, &end);
-            if (err != FISKTA_E_OK) {
-                return err;
-            }
-            end = view_clamp(c_view, io, end);
-        } else {
-            end = line_start;
-            err = io_step_lines(io, line_start, op->u.take_len.offset, &start);
-            if (err != FISKTA_E_OK) {
-                return err;
-            }
-            start = clamp64(start, view_bof(c_view), end);
-        }
-    } else { // FISKTA_UNIT_CHARS
-        i64 cstart;
-        enum FisktaErr err = io_prev_char_start(io, *c_cursor, &cstart);
-        if (err != FISKTA_E_OK) {
-            return err;
-        }
-        if (op->u.take_len.offset > 0) {
-            start = cstart;
-            err = io_step_chars(io, cstart, op->u.take_len.offset, &end);
-            if (err != FISKTA_E_OK) {
-                return err;
-            }
-            end = view_clamp(c_view, io, end);
-        } else {
-            end = cstart;
-            i64 s;
-            err = io_step_chars(io, cstart, op->u.take_len.offset, &s);
-            if (err != FISKTA_E_OK) {
-                return err;
-            }
-            start = clamp64(s, view_bof(c_view), end);
-        }
+    FisktaUnit unit = op->u.take_len.unit;
+    i64 anchor;
+    enum FisktaErr err = io_unit_start(io, c_view, *c_cursor, unit, &anchor);
+    if (err != FISKTA_E_OK) {
+        return err;
     }
+    IoStep step;
+    err = io_step(io, c_view, anchor, unit, op->u.take_len.offset, &step);
+    if (err != FISKTA_E_OK) {
+        return err;
+    }
+    i64 start = step.pos < anchor ? step.pos : anchor;
+    i64 end = step.pos > anchor ? step.pos : anchor;
 
     // Stage the range
     enum FisktaErr err_stage = stage_file_range(ranges, range_count, range_cap, start, end);
@@ -554,7 +463,7 @@ static enum FisktaErr take_len_op(
         return err_stage;
     }
     if (start != end) {
-        *c_cursor = start > end ? start : end;
+        *c_cursor = end;
     }
     return FISKTA_E_OK;
 }
@@ -572,15 +481,15 @@ static enum FisktaErr take_to_op(
     i32 label_count,
     const FisktaView* c_view)
 {
-    i64 target;
+    IoStep target;
     LocationContext loc_ctx = make_location_context(vm, c_last_match, *c_cursor, label_writes, label_count, c_view);
-    enum FisktaErr err = resolve_location(&op->u.take_to.to, io, &loc_ctx, CLAMP_VIEW, &target);
+    enum FisktaErr err = resolve_location(&op->u.take_to.to, io, &loc_ctx, &target);
     if (err != FISKTA_E_OK) {
         return err;
     }
 
     i64 start = view_clamp(c_view, io, *c_cursor);
-    i64 end = view_clamp(c_view, io, target);
+    i64 end = target.pos;
 
     // Order-normalized emit
     if (start > end) {
@@ -641,7 +550,7 @@ static enum FisktaErr take_until_common(
     c_last_match->end = me;
     c_last_match->valid = true;
 
-    i64 target;
+    i64 dst = ms;
     bool has_at;
     const FisktaLocExpr* at;
     if (kind == FISKTA_OP_TAKE_UNTIL_RE) {
@@ -657,15 +566,13 @@ static enum FisktaErr take_until_common(
 
     if (has_at) {
         LocationContext loc_ctx = make_location_context(vm, c_last_match, ms, label_writes, label_count, c_view);
-        err = resolve_location(at, io, &loc_ctx, CLAMP_VIEW, &target);
+        IoStep target;
+        err = resolve_location(at, io, &loc_ctx, &target);
         if (err != FISKTA_E_OK) {
             return err;
         }
-    } else {
-        target = ms;
+        dst = target.pos;
     }
-
-    i64 dst = view_clamp(c_view, io, target);
 
     // Stage [cursor, dst) ONLY (no order-normalization)
     i64 range_start = view_clamp(c_view, io, *c_cursor);

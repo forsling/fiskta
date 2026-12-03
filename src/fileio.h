@@ -118,6 +118,20 @@ enum FisktaErr io_read_at(File* io, i64 offset, unsigned char* dest, size_t requ
 
 static inline i64 io_size(const File* io) { return io->size; }
 
+// Navigation uses absolute cursor positions, including the upper endpoint.
+static inline i64 view_bof(const FisktaView* v) { return (v && v->active) ? v->lo : 0; }
+static inline i64 view_eof(const FisktaView* v, const File* io) { return (v && v->active) ? v->hi : io_size(io); }
+
+typedef struct {
+    i64 pos;
+    bool shortened; // The requested offset ran out of units before it was complete.
+} IoStep;
+
+// Snap to the containing line/character, or keep the byte position.
+enum FisktaErr io_unit_start(File* io, const FisktaView* view, i64 pos, FisktaUnit unit, i64* out);
+// Move from start, reporting an exact hit or a shortened move at either edge.
+enum FisktaErr io_step(File* io, const FisktaView* view, i64 start, FisktaUnit unit, i64 delta, IoStep* out);
+
 // Line navigation functions
 // IMPORTANT: Both functions return positions AFTER newlines:
 // - io_line_start: returns position after the previous '\n' (or 0 if no previous '\n')

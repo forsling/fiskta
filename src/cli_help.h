@@ -73,8 +73,8 @@ static inline void print_usage(void)
     printf("\n");
     printf("LOCATIONS:\n");
     printf("  cursor                      Current cursor position\n");
-    printf("  BOF                         Beginning of file\n");
-    printf("  EOF                         End of file\n");
+    printf("  BOF                         Beginning of the active view\n");
+    printf("  EOF                         End of the active view\n");
     printf("  match-start                 Start of last match\n");
     printf("  match-end                   End of last match\n");
     printf("  line-start                  Start of current line\n");

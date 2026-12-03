@@ -2636,13 +2636,13 @@ def tests():
              tokens=["view","BOF+2b","EOF-2b","skip","to","BOF+3b","take","+2b"], input_file="overlap.txt",
              expect=dict(stdout="fg", exit=0)),  # BOF+3b in view is position 5, take +2b gives fg
 
-        dict(id="view-010-goto-outside-view-fails",
+        dict(id="view-010-goto-clamps-at-bof",
              tokens=["view","BOF+2b","EOF-2b","skip","to","BOF-1b","take","+2b"], input_file="overlap.txt",
-             expect=dict(stdout="", exit=PROGRAM_FAIL_EXIT)),
+             expect=dict(stdout="cd", exit=0)),
 
-        dict(id="view-011-goto-outside-view-eof",
-             tokens=["view","BOF+2b","EOF-2b","skip","to","EOF+1b","take","+2b"], input_file="overlap.txt",
-             expect=dict(stdout="", exit=PROGRAM_FAIL_EXIT)),
+        dict(id="view-011-goto-clamps-at-eof-skips-fallback",
+             tokens=["view","BOF+2b","EOF-2b","skip","to","EOF+1b","print",r"\c","OR","print","fallback"],
+             input_file="overlap.txt", expect=dict(stdout="8", exit=0)),
 
         # View with take operations
         dict(id="view-012-view-take-len-positive",
@@ -2828,6 +2828,37 @@ def tests():
              tokens=["view","BOF","EOF","take","+1b"], input_file="overlap.txt",
              expect=dict(stdout="a", exit=0)),
 
+        # Hidden labels fail even when the offset would bring them back inside.
+        # An OR recovery must see the cursor and view from before the failed clause.
+        dict(id="view-051-hidden-staged-label-rolls-back",
+             tokens=["label","MARK","view","BOF+2b","EOF","skip","to","MARK+3b","OR","label","MARK","take","2b"],
+             input_file="overlap.txt", expect=dict(stdout="ab", exit=0)),
+
+        dict(id="view-052-hidden-committed-label",
+             tokens=["label","MARK","THEN","view","BOF+2b","EOF","THEN","take","to","MARK+3b",
+                     "OR","clear","view","skip","to","MARK","take","2b"],
+             input_file="overlap.txt", expect=dict(stdout="ab", exit=0)),
+
+        dict(id="view-053-eof-label-in-empty-view",
+             tokens=["skip","to","EOF","label","MARK","view","EOF","EOF","skip","to","MARK-1c","print",r"\c"],
+             input_file="overlap.txt", expect=dict(stdout="10", exit=0)),
+
+        dict(id="view-054-split-utf8-characters",
+             tokens=["view","BOF+2b","EOF-2b","take","1c","skip","to","EOF","take","-1c"],
+             input_file="-", stdin="aé日b".encode(), expect=dict(stdout_sha256=sha256(bytes.fromhex("a9 97")), exit=0)),
+
+        dict(id="view-055-hidden-search-bound",
+             tokens=["label","MARK","view","BOF+2b","EOF","find","to","MARK+5b","c"],
+             input_file="overlap.txt", expect=dict(stdout="", exit=PROGRAM_FAIL_EXIT)),
+
+        dict(id="view-056-hidden-nested-endpoint",
+             tokens=["label","MARK","view","BOF+2b","EOF","view","MARK+3b","EOF"],
+             input_file="overlap.txt", expect=dict(stdout="", exit=PROGRAM_FAIL_EXIT)),
+
+        dict(id="view-057-take-until-endpoint-clamps",
+             tokens=["view","BOF+2b","EOF-2b","take","until","d","at","match-end+100b"],
+             input_file="overlap.txt", expect=dict(stdout="cdefgh", exit=0)),
+
         # ---------- CLI option smoke tests ----------
         dict(id="cli-001-version-flag",
              tokens=["--version"], input_file=None,
@@ -2924,6 +2955,14 @@ def tests():
              tokens=["take","+2b"], input_file="overlap.txt",
              extra_args=["--continue","1ms","--until-idle","0"],
              expect=dict(stdout="abcdefghij", exit=0)),  # consumes all data before idle
+
+        # On the second iteration MARK lies below the implicit BOF. The first
+        # fallback fails to resolve it. Clearing the view makes MARK usable again.
+        dict(id="loop-002-hidden-label-between-iterations",
+             tokens=["label","MARK","take","1b","OR","take","to","MARK+2b","skip","to","EOF",
+                     "OR","clear","view","skip","to","MARK","take","1b","skip","to","EOF"],
+             input_file="overlap.txt", extra_args=["--continue","-u","0"],
+             expect=dict(stdout="aa", exit=0)),
 
         dict(id="loop-010-follow-idle-empty",
              tokens=["take","0b","THEN","skip","to","EOF"], input_file="empty.txt",

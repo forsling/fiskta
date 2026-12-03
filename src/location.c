@@ -2,11 +2,10 @@
 #include "fileio.h"
 #include "fiskta_types.h"
 #include "util.h"
-#include <limits.h>
 
 enum FisktaErr resolve_location(
     const FisktaLocExpr* loc, File* io, const LocationContext* ctx,
-    ClampPolicy clamp, i64* out)
+    IoStep* out)
 {
     const FisktaVM* vm = ctx->vm;
     const FisktaMatch* staged_match = ctx->staged_match;
@@ -14,6 +13,8 @@ enum FisktaErr resolve_location(
     const LabelWrite* staged_labels = ctx->staged_labels;
     const i32 staged_label_count = ctx->staged_label_count;
     const FisktaView* c_view = ctx->view;
+    i64 lo = view_bof(c_view);
+    i64 hi = view_eof(c_view, io);
     i64 base = 0;
 
     /*************************
@@ -21,13 +22,13 @@ enum FisktaErr resolve_location(
      *************************/
     switch (loc->base) {
     case FISKTA_LOC_CURSOR:
-        base = staged_cursor;
+        base = view_clamp(c_view, io, staged_cursor);
         break;
     case FISKTA_LOC_BOF:
-        base = view_bof(c_view);
+        base = lo;
         break;
     case FISKTA_LOC_EOF:
-        base = view_eof(c_view, io);
+        base = hi;
         break;
     case FISKTA_LOC_NAME: {
         // Validate label index bounds
@@ -56,83 +57,44 @@ enum FisktaErr resolve_location(
                 found = true;
             }
         }
-        if (!found) {
+        if (!found || base < lo || base > hi) {
             return FISKTA_E_LOC_RESOLVE;
         }
         break;
     }
     case FISKTA_LOC_MATCH_START:
-        if (!staged_match->valid) {
-            return FISKTA_E_LOC_RESOLVE;
-        }
-        base = staged_match->start;
-        break;
     case FISKTA_LOC_MATCH_END:
-        if (!staged_match->valid) {
+        if (!staged_match->valid || staged_match->start < lo || staged_match->end > hi
+            || staged_match->start > staged_match->end) {
             return FISKTA_E_LOC_RESOLVE;
         }
-        base = staged_match->end;
+        base = loc->base == FISKTA_LOC_MATCH_START ? staged_match->start : staged_match->end;
         break;
     case FISKTA_LOC_LINE_START: {
-        i64 anchor = staged_cursor;
-        enum FisktaErr e = io_line_start(io, anchor, &base);
-        if (e != FISKTA_E_OK) {
-            return e;
-        }
-        if (base < view_bof(c_view)) {
-            base = view_bof(c_view);
+        enum FisktaErr err = io_unit_start(io, c_view, staged_cursor, FISKTA_UNIT_LINES, &base);
+        if (err != FISKTA_E_OK) {
+            return err;
         }
         break;
     }
     case FISKTA_LOC_LINE_END: {
-        i64 anchor = staged_cursor;
-        enum FisktaErr e = io_line_end(io, anchor, &base);
-        if (e != FISKTA_E_OK) {
-            return e;
+        IoStep end;
+        enum FisktaErr err = io_step(io, c_view, staged_cursor, FISKTA_UNIT_LINES, 1, &end);
+        if (err != FISKTA_E_OK) {
+            return err;
         }
-        if (base > view_eof(c_view, io)) {
-            base = view_eof(c_view, io);
-        }
+        base = end.pos;
         break;
     }
     default:
         return FISKTA_E_PARSE;
     }
 
-    /*************************
-     * APPLY OFFSET (IF ANY) *
-     *************************/
-    if (loc->offset != 0) {
-        if (loc->unit == FISKTA_UNIT_BYTES) {
-            apply_delta_with_clamp(&base, loc->offset, c_view, io, clamp);
-        } else if (loc->unit == FISKTA_UNIT_LINES) {
-            enum FisktaErr e = io_step_lines(io, base, loc->offset, &base);
-            if (e != FISKTA_E_OK) {
-                return e;
-            }
-        } else { // FISKTA_UNIT_CHARS
-            i64 cs;
-            enum FisktaErr e = io_prev_char_start(io, base, &cs);
-            if (e != FISKTA_E_OK) {
-                return e;
-            }
-            e = io_step_chars(io, cs, loc->offset, &cs);
-            if (e != FISKTA_E_OK) {
-                return e;
-            }
-            base = cs;
+    if (loc->unit == FISKTA_UNIT_CHARS && loc->offset != 0) {
+        enum FisktaErr err = io_unit_start(io, c_view, base, loc->unit, &base);
+        if (err != FISKTA_E_OK) {
+            return err;
         }
     }
-
-    /*******************
-     * CLAMP TO BOUNDS *
-     *******************/
-    if (clamp == CLAMP_VIEW) {
-        *out = view_clamp(c_view, io, base);
-    } else if (clamp == CLAMP_FILE) {
-        *out = clamp64(base, 0, io_size(io));
-    } else {
-        *out = base;
-    }
-    return FISKTA_E_OK;
+    return io_step(io, c_view, base, loc->unit, loc->offset, out);
 }

@@ -4,7 +4,7 @@
 // Tests location resolution directly against in-memory inputs, covering:
 //   - All base location types (cursor, BOF, EOF, labels, match, line boundaries)
 //   - Offset application in bytes, lines, and chars (UTF-8)
-//   - Clamping policies (CLAMP_NONE, CLAMP_FILE, CLAMP_VIEW)
+//   - View boundaries and shortened movements
 //   - Staged vs committed label precedence
 //   - Error conditions (unset labels, invalid match)
 //
@@ -99,7 +99,6 @@ static enum FisktaErr resolve_location_state(
     const LabelWrite* staged_labels,
     i32 staged_label_count,
     const FisktaView* view,
-    ClampPolicy clamp,
     i64* out)
 {
     LocationContext ctx = {
@@ -110,7 +109,10 @@ static enum FisktaErr resolve_location_state(
         .staged_label_count = staged_label_count,
         .view = view,
     };
-    return resolve_location(loc_expr, io, &ctx, clamp, out);
+    IoStep step = { 0 };
+    enum FisktaErr err = resolve_location(loc_expr, io, &ctx, &step);
+    *out = step.pos;
+    return err;
 }
 
 // ---- Test groups ----
@@ -125,33 +127,28 @@ static void test_cursor(File* io)
 
     // cursor with no offset
     l = loc(FISKTA_LOC_CURSOR, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 10, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 10, NULL, 0, NULL, &out);
     check_ok("cursor-bare", e, out, 10);
 
     // cursor +5 bytes
     l = loc(FISKTA_LOC_CURSOR, 5, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 10, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 10, NULL, 0, NULL, &out);
     check_ok("cursor+5b", e, out, 15);
 
     // cursor -3 bytes
     l = loc(FISKTA_LOC_CURSOR, -3, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 10, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 10, NULL, 0, NULL, &out);
     check_ok("cursor-3b", e, out, 7);
 
     // cursor clamped to 0
     l = loc(FISKTA_LOC_CURSOR, -100, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, &out);
     check_ok("cursor-clamp-lo", e, out, 0);
 
     // cursor clamped to file size
     l = loc(FISKTA_LOC_CURSOR, 10000, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, &out);
     check_ok("cursor-clamp-hi", e, out, io_size(io));
-
-    // cursor with CLAMP_NONE (no clamping)
-    l = loc(FISKTA_LOC_CURSOR, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 999, NULL, 0, NULL, CLAMP_NONE, &out);
-    check_ok("cursor-no-clamp", e, out, 999);
 }
 
 static void test_bof_eof(File* io)
@@ -164,33 +161,33 @@ static void test_bof_eof(File* io)
 
     // BOF with no view
     l = loc(FISKTA_LOC_BOF, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, &out);
     check_ok("bof-no-view", e, out, 0);
 
     // EOF with no view
     l = loc(FISKTA_LOC_EOF, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, &out);
     check_ok("eof-no-view", e, out, io_size(io));
 
     // BOF with active view
-    FisktaView v = { .lo = 10, .hi = 20, .active = true };
+    FisktaView v = { .lo = 10, .hi = 16, .active = true };
     l = loc(FISKTA_LOC_BOF, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, &v, CLAMP_VIEW, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, &v, &out);
     check_ok("bof-view", e, out, 10);
 
     // EOF with active view
     l = loc(FISKTA_LOC_EOF, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, &v, CLAMP_VIEW, &out);
-    check_ok("eof-view", e, out, 20);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, &v, &out);
+    check_ok("eof-view", e, out, 16);
 
     // BOF +3 bytes
     l = loc(FISKTA_LOC_BOF, 3, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, &out);
     check_ok("bof+3b", e, out, 3);
 
     // EOF -2 bytes
     l = loc(FISKTA_LOC_EOF, -2, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, NULL, &out);
     check_ok("eof-2b", e, out, io_size(io) - 2);
 }
 
@@ -205,21 +202,26 @@ static void test_match(File* io)
     FisktaMatch m = { .start = 3, .end = 7, .valid = true };
 
     l = loc(FISKTA_LOC_MATCH_START, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("match-start", e, out, 3);
 
     l = loc(FISKTA_LOC_MATCH_END, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("match-end", e, out, 7);
 
     l = loc(FISKTA_LOC_MATCH_START, 2, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("match-start+2b", e, out, 5);
+
+    FisktaView view = { .active = true, .lo = 5, .hi = 10 };
+    l = loc(FISKTA_LOC_MATCH_END, 0, FISKTA_UNIT_BYTES, -1);
+    e = resolve_location_state(&l, io, &vm, &m, 5, NULL, 0, &view, &out);
+    check_err("match-end-inside-straddling-match", e, FISKTA_E_LOC_RESOLVE);
 
     // Invalid match → error
     FisktaMatch mi = { .valid = false };
     l = loc(FISKTA_LOC_MATCH_START, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &mi, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &mi, 0, NULL, 0, NULL, &out);
     check_err("match-invalid", e, FISKTA_E_LOC_RESOLVE);
 }
 
@@ -232,40 +234,40 @@ static void test_labels(File* io)
     FisktaLocExpr l;
 
     // Committed label
-    vm.label_pos[0] = 42;
+    vm.label_pos[0] = 4;
     l = loc(FISKTA_LOC_NAME, 0, FISKTA_UNIT_BYTES, 0);
-    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, CLAMP_NONE, &out);
-    check_ok("label-committed", e, out, 42);
+    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, &out);
+    check_ok("label-committed", e, out, 4);
 
     // Staged label overrides committed
     LabelWrite staged[2];
-    staged[0] = (LabelWrite){ .pos = 99, .name_idx = 0 };
+    staged[0] = (LabelWrite){ .pos = 9, .name_idx = 0 };
     l = loc(FISKTA_LOC_NAME, 0, FISKTA_UNIT_BYTES, 0);
-    e = resolve_location_state(&l, io, &vm, &m, 0, staged, 1, NULL, CLAMP_NONE, &out);
-    check_ok("label-staged-override", e, out, 99);
+    e = resolve_location_state(&l, io, &vm, &m, 0, staged, 1, NULL, &out);
+    check_ok("label-staged-override", e, out, 9);
 
     // Staged label: most recent write wins
     staged[0] = (LabelWrite){ .pos = 10, .name_idx = 0 };
-    staged[1] = (LabelWrite){ .pos = 20, .name_idx = 0 };
+    staged[1] = (LabelWrite){ .pos = 16, .name_idx = 0 };
     l = loc(FISKTA_LOC_NAME, 0, FISKTA_UNIT_BYTES, 0);
-    e = resolve_location_state(&l, io, &vm, &m, 0, staged, 2, NULL, CLAMP_NONE, &out);
-    check_ok("label-staged-last-wins", e, out, 20);
+    e = resolve_location_state(&l, io, &vm, &m, 0, staged, 2, NULL, &out);
+    check_ok("label-staged-last-wins", e, out, 16);
 
     // Staged clear (pos < 0) → error
     staged[0] = (LabelWrite){ .pos = -1, .name_idx = 0 };
     l = loc(FISKTA_LOC_NAME, 0, FISKTA_UNIT_BYTES, 0);
-    e = resolve_location_state(&l, io, &vm, &m, 0, staged, 1, NULL, CLAMP_NONE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 0, staged, 1, NULL, &out);
     check_err("label-staged-cleared", e, FISKTA_E_LOC_RESOLVE);
 
     // Unset label → error
     FisktaVM vm2 = make_vm(0);
     l = loc(FISKTA_LOC_NAME, 0, FISKTA_UNIT_BYTES, 5);
-    e = resolve_location_state(&l, io, &vm2, &m, 0, NULL, 0, NULL, CLAMP_NONE, &out);
+    e = resolve_location_state(&l, io, &vm2, &m, 0, NULL, 0, NULL, &out);
     check_err("label-unset", e, FISKTA_E_LOC_RESOLVE);
 
     // Out-of-bounds label index → parse error
     l = loc(FISKTA_LOC_NAME, 0, FISKTA_UNIT_BYTES, FISKTA_MAX_LABELS);
-    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, CLAMP_NONE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, &out);
     check_err("label-oob", e, FISKTA_E_PARSE);
 }
 
@@ -280,24 +282,24 @@ static void test_lines(File* io)
 
     // LINE_START at cursor in middle of "World" (offset 8)
     l = loc(FISKTA_LOC_LINE_START, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, NULL, &out);
     check_ok("line-start-mid", e, out, 6); // "World" starts at byte 6
 
     // LINE_END at cursor in middle of "World" (offset 8)
     l = loc(FISKTA_LOC_LINE_END, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, NULL, &out);
     check_ok("line-end-mid", e, out, 12); // "World\n" ends at byte 12
 
     // LINE_START at byte 0 → stays at 0
     l = loc(FISKTA_LOC_LINE_START, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("line-start-first", e, out, 0);
 
     // LINE_START clamped by view
     FisktaView v = { .lo = 8, .hi = 16, .active = true };
     l = loc(FISKTA_LOC_LINE_START, 0, FISKTA_UNIT_BYTES, -1);
     // cursor at 9 ("orld\n"), line starts at 6 but view.lo=8
-    e = resolve_location_state(&l, io, &vm, &m, 9, NULL, 0, &v, CLAMP_VIEW, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 9, NULL, 0, &v, &out);
     check_ok("line-start-view-clamp", e, out, 8);
 }
 
@@ -312,17 +314,17 @@ static void test_line_offset(File* io)
 
     // cursor at 0, +1 line → line start of "World" = 6
     l = loc(FISKTA_LOC_CURSOR, 1, FISKTA_UNIT_LINES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("cursor+1line", e, out, 6);
 
     // cursor at 6 ("World"), +1 line → line start of "Test" = 12
     l = loc(FISKTA_LOC_CURSOR, 1, FISKTA_UNIT_LINES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 6, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 6, NULL, 0, NULL, &out);
     check_ok("cursor+1line-from6", e, out, 12);
 
     // cursor at 12 ("Test"), -1 line → line start of "World" = 6
     l = loc(FISKTA_LOC_CURSOR, -1, FISKTA_UNIT_LINES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 12, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 12, NULL, 0, NULL, &out);
     check_ok("cursor-1line", e, out, 6);
 }
 
@@ -337,22 +339,22 @@ static void test_utf8_chars(File* io_utf8)
 
     // cursor at 0, +1 char → byte 1 (past 'a')
     l = loc(FISKTA_LOC_CURSOR, 1, FISKTA_UNIT_CHARS, -1);
-    e = resolve_location_state(&l, io_utf8, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io_utf8, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("utf8+1char", e, out, 1);
 
     // cursor at 0, +2 chars → byte 3 (past 'a' + 'é')
     l = loc(FISKTA_LOC_CURSOR, 2, FISKTA_UNIT_CHARS, -1);
-    e = resolve_location_state(&l, io_utf8, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io_utf8, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("utf8+2chars", e, out, 3);
 
     // cursor at 0, +3 chars → byte 6 (past 'a' + 'é' + '日')
     l = loc(FISKTA_LOC_CURSOR, 3, FISKTA_UNIT_CHARS, -1);
-    e = resolve_location_state(&l, io_utf8, &vm, &m, 0, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io_utf8, &vm, &m, 0, NULL, 0, NULL, &out);
     check_ok("utf8+3chars", e, out, 6);
 
     // cursor at 6 ('b'), -1 char → byte 3 ('日' start)
     l = loc(FISKTA_LOC_CURSOR, -1, FISKTA_UNIT_CHARS, -1);
-    e = resolve_location_state(&l, io_utf8, &vm, &m, 6, NULL, 0, NULL, CLAMP_FILE, &out);
+    e = resolve_location_state(&l, io_utf8, &vm, &m, 6, NULL, 0, NULL, &out);
     check_ok("utf8-1char", e, out, 3);
 }
 
@@ -367,28 +369,75 @@ static void test_view_clamping(File* io)
 
     // cursor at 3, clamped to view → 5
     l = loc(FISKTA_LOC_CURSOR, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 3, NULL, 0, &v, CLAMP_VIEW, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 3, NULL, 0, &v, &out);
     check_ok("view-clamp-lo", e, out, 5);
 
     // cursor at 15, clamped to view → 12
     l = loc(FISKTA_LOC_CURSOR, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 15, NULL, 0, &v, CLAMP_VIEW, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 15, NULL, 0, &v, &out);
     check_ok("view-clamp-hi", e, out, 12);
 
     // cursor at 8, within view → 8
     l = loc(FISKTA_LOC_CURSOR, 0, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, &v, CLAMP_VIEW, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, &v, &out);
     check_ok("view-within", e, out, 8);
 
     // cursor +100 bytes, clamped to view hi
     l = loc(FISKTA_LOC_CURSOR, 100, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, &v, CLAMP_VIEW, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, &v, &out);
     check_ok("view-offset-clamp-hi", e, out, 12);
 
     // cursor -100 bytes, clamped to view lo
     l = loc(FISKTA_LOC_CURSOR, -100, FISKTA_UNIT_BYTES, -1);
-    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, &v, CLAMP_VIEW, &out);
+    e = resolve_location_state(&l, io, &vm, &m, 8, NULL, 0, &v, &out);
     check_ok("view-offset-clamp-lo", e, out, 5);
+}
+
+static void check_step(File* io, const FisktaView* view, const char* name, i64 cursor,
+    FisktaLocBase base, FisktaUnit unit, i64 delta, i64 want, bool shortened)
+{
+    LocationContext ctx = { .staged_cursor = cursor, .view = view };
+    FisktaLocExpr expr = loc(base, delta, unit, -1);
+    IoStep step = { 0 };
+    enum FisktaErr err = resolve_location(&expr, io, &ctx, &step);
+    if (err == FISKTA_E_OK && step.shortened != shortened) {
+        printf("[FAIL] %s — want shortened=%d, got %d\n", name, shortened, step.shortened);
+        g_fail++;
+    } else {
+        check_ok(name, err, step.pos, want);
+    }
+}
+
+static void test_boundaries(File* io)
+{
+    // "Hello\nWorld\nTest\n", sliced to "o\nW".
+    FisktaView view = { .lo = 4, .hi = 7, .active = true };
+    check_step(io, &view, "byte-exact-hi", 4, FISKTA_LOC_CURSOR, FISKTA_UNIT_BYTES, 3, 7, false);
+    check_step(io, &view, "byte-over-hi", 4, FISKTA_LOC_CURSOR, FISKTA_UNIT_BYTES, INT64_MAX, 7, true);
+    check_step(io, &view, "byte-over-lo", 7, FISKTA_LOC_CURSOR, FISKTA_UNIT_BYTES, INT64_MIN, 4, true);
+    check_step(io, &view, "line-exact-hi", 4, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, 2, 7, false);
+    check_step(io, &view, "line-over-hi", 4, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, 3, 7, true);
+    check_step(io, &view, "line-exact-lo", 7, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, -2, 4, false);
+    check_step(io, &view, "line-over-lo", 7, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, -3, 4, true);
+    check_step(io, &view, "line-start-at-view-edge", 5, FISKTA_LOC_LINE_START, FISKTA_UNIT_LINES, 0, 4, false);
+    check_step(io, &view, "line-end-at-view-edge", 6, FISKTA_LOC_LINE_END, FISKTA_UNIT_LINES, 0, 7, false);
+    check_step(io, NULL, "line-exact-physical-eof", 0, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, 3, 17, false);
+    check_step(io, NULL, "line-over-physical-eof", 0, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, 4, 17, true);
+    view.lo = view.hi;
+    check_step(io, &view, "empty-view-zero", 7, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, 0, 7, false);
+    check_step(io, &view, "empty-view-forward", 7, FISKTA_LOC_CURSOR, FISKTA_UNIT_LINES, 1, 7, true);
+}
+
+static void test_split_chars(File* io)
+{
+    // Slice "aé日b" through both multibyte characters, leaving A9 E6 97.
+    FisktaView view = { .lo = 2, .hi = 5, .active = true };
+    check_step(io, &view, "split-char-forward", 2, FISKTA_LOC_CURSOR, FISKTA_UNIT_CHARS, 2, 4, false);
+    check_step(io, &view, "split-char-backward", 5, FISKTA_LOC_CURSOR, FISKTA_UNIT_CHARS, -1, 4, false);
+    check_step(io, &view, "char-exact-hi", 2, FISKTA_LOC_CURSOR, FISKTA_UNIT_CHARS, 3, 5, false);
+    check_step(io, &view, "char-over-hi", 2, FISKTA_LOC_CURSOR, FISKTA_UNIT_CHARS, 4, 5, true);
+    check_step(io, &view, "char-exact-lo", 5, FISKTA_LOC_CURSOR, FISKTA_UNIT_CHARS, -3, 2, false);
+    check_step(io, &view, "char-over-lo", 5, FISKTA_LOC_CURSOR, FISKTA_UNIT_CHARS, -4, 2, true);
 }
 
 int main(int argc, char** argv)
@@ -409,6 +458,7 @@ int main(int argc, char** argv)
     if (open_buf(&io, sbuf, "Hello\nWorld\nTest\n") < 0)
         return 1;
 
+    test_boundaries(&io);
     test_cursor(&io);
     test_bof_eof(&io);
     test_match(&io);
@@ -424,6 +474,7 @@ int main(int argc, char** argv)
     if (io_open_buffer(&io_utf8, utf8_data, 7, sbuf, SEARCH_BUF_CAP) != FISKTA_E_OK)
         return 1;
     test_utf8_chars(&io_utf8);
+    test_split_chars(&io_utf8);
     io_close(&io_utf8);
 
     free(sbuf);

@@ -47,15 +47,15 @@ Locations are used with `to`, `skip to`, `take to`, `view`, and as label targets
 | Location | Meaning |
 |----------|---------|
 | `cursor` | Current position |
-| `BOF` | Beginning of file |
-| `EOF` | End of file |
+| `BOF` | Beginning of the active view (byte 0 over the full file) |
+| `EOF` | End of the active view (file size over the full file) |
 | `match-start` | Start of last match |
 | `match-end` | End of last match |
 | `line-start` | Start of current line (relative to cursor, or to match after an `at`) |
 | `line-end` | End of current line (relative to cursor, or to match after an `at`) |
 | `<LABEL>` | A named label position |
 
-Locations accept offsets: `EOF-10b`, `match-end+1b`, `BOF+100b`.
+Locations accept offsets such as `EOF-10b`, `match-end+1b`, and `BOF+100b`. An offset that runs past the view stops at its edge. For example, with 40 bytes left, `skip to cursor+100b` succeeds at EOF. Cursor positions, including those printed by `\c`, are absolute byte offsets in the file.
 
 ### Clauses and atomicity
 
@@ -224,7 +224,9 @@ data: footer:
 
 ### Views
 
-Restrict all operations to a region of the file. Operations cannot read, search, or move outside the view.
+A view defines the bytes available to search, extract, and navigate. A line cut short by the view ends at its EOF. Bytes left over from a split UTF-8 character each count as one character.
+
+A label must lie inside the view or at either endpoint, even if an offset would bring it back inside. A hidden label keeps its name and becomes usable again after `clear view`. Narrowing the view discards the last match if any of its bytes fall outside.
 
 ```
 view BOF+100b EOF-100b        # ignore first and last 100 bytes
