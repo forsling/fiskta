@@ -27,7 +27,7 @@ SRCS_LIB := src/parse.c src/fiskta.c src/engine.c src/fileio.c \
              src/location.c
 SRCS_CLI := src/main.c $(SRCS_LIB)
 OBJS_LIB := $(SRCS_LIB:.c=.o)
-HEADERS  := src/fiskta.h src/fiskta_types.h src/regex_vm.h src/regex_prog.h src/fileio.h
+HEADERS  := src/fiskta.h src/fiskta_types.h
 
 CFLAGS_COMMON := -std=c11 -Wall -Werror -Wextra -Wconversion -Wshadow \
                  -Wcast-qual -Wpointer-arith -Wbad-function-cast -Wundef \
@@ -96,6 +96,7 @@ dist/lib/libfiskta.a: $(OBJS_LIB) | dist/lib
 	$(CC) $(CFLAGS_REL) -fPIC -c $< -o $@
 
 dist/include/fiskta.h: $(HEADERS) | dist/include
+	rm -f dist/include/*.h
 	cp $(HEADERS) dist/include/
 
 dist/bin dist/lib dist/include:

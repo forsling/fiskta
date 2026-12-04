@@ -64,13 +64,7 @@ static bool parse_cli_args(int argc, char** argv,
         return false;
     }
 
-    FisktaRuntimeConfig cfg = {
-        .loop_ms = 0,
-        .loop_enabled = false,
-        .ignore_loop_failures = false,
-        .idle_timeout_ms = -1,
-        .exec_timeout_ms = -1
-    };
+    FisktaRuntimeConfig cfg = { 0 };
     const char* input_path = "-";
     const char* ops_arg = NULL;
     const char* ops_file = NULL;
@@ -124,6 +118,7 @@ static bool parse_cli_args(int argc, char** argv,
                 *exit_code_out = FISKTA_EXIT_USAGE;
                 return false;
             }
+            cfg.has_idle_timeout = (cfg.idle_timeout_ms >= 0);
             argi += 2;
             continue;
         }
@@ -132,6 +127,7 @@ static bool parse_cli_args(int argc, char** argv,
                 *exit_code_out = FISKTA_EXIT_USAGE;
                 return false;
             }
+            cfg.has_idle_timeout = (cfg.idle_timeout_ms >= 0);
             argi++;
             continue;
         }
@@ -149,6 +145,7 @@ static bool parse_cli_args(int argc, char** argv,
                 *exit_code_out = FISKTA_EXIT_USAGE;
                 return false;
             }
+            cfg.has_idle_timeout = (cfg.idle_timeout_ms >= 0);
             argi++;
             continue;
         }
@@ -162,6 +159,7 @@ static bool parse_cli_args(int argc, char** argv,
                 *exit_code_out = FISKTA_EXIT_USAGE;
                 return false;
             }
+            cfg.has_exec_timeout = true;
             argi += 2;
             continue;
         }
@@ -170,6 +168,7 @@ static bool parse_cli_args(int argc, char** argv,
                 *exit_code_out = FISKTA_EXIT_USAGE;
                 return false;
             }
+            cfg.has_exec_timeout = true;
             argi++;
             continue;
         }

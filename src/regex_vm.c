@@ -150,16 +150,51 @@ static void prune_threads_for_best_fast(ReList* l, i64 best_ms)
 }
 
 // Number of 32-bit signature slots per pc in the seen table.
-// 8 slots for robustness with nested quantifiers
+// 8 slots (32 bytes per pc) for robustness with nested quantifiers.
 #ifndef RE_SEEN_SLOTS
 #define RE_SEEN_SLOTS 8
 #endif
 
-// Fast 32-bit signature over the counter array (and optional lazy priority). Guarantees non-zero.
-// Only hashes active counters (up to highest non-zero index) to reduce aliasing.
-static inline u32 re_state_sig(const int* cnt, int n, u64 priority, unsigned char has_lazy)
+#define RE_SEEN_STRIDE ((size_t)RE_SEEN_SLOTS * sizeof(u32))
+#define RE_SEEN_SLOTS_64 (RE_SEEN_SLOTS / 2)
+
+// Exact dominance record for counter-free lazy patterns (24 bytes <= 32-byte stride).
+typedef struct {
+    i64 start;
+    u64 prio;
+    u32 gen;
+} ReLazySeen;
+
+// Exact dominance dedup for counter-free lazy patterns:
+// At a given (pc, pos), an earlier start strictly dominates a later start, and
+// for equal starts a lower-or-equal lazy priority strictly dominates a higher one.
+static inline int re_lazy_seen_hit_or_set(unsigned char* seen, int pc, u32 gen, i64 start, u64 prio)
 {
-    // Find highest non-zero counter
+    unsigned char* slot = seen + ((size_t)pc * RE_SEEN_STRIDE);
+    ReLazySeen cur;
+    memcpy(&cur, slot, sizeof(cur));
+    if (cur.gen == gen) {
+        if (start > cur.start) {
+            return 1;
+        }
+        if (start == cur.start && prio >= cur.prio) {
+            return 1;
+        }
+    }
+    cur.start = start;
+    cur.prio = prio;
+    cur.gen = gen;
+    memcpy(slot, &cur, sizeof(cur));
+    return 0;
+}
+
+// 64-bit signature over counter state (and optional lazy priority). Guarantees non-zero.
+// - When !has_lazy and <= 4 counters all fit in 15 bits (0..32767), packs counters
+//   EXACTLY with bit 63 set (zero hash collisions).
+// - Otherwise computes a 64-bit FNV-1a + splitmix64 hash with bit 63 cleared
+//   (disjoint from exact-packed tags).
+static inline u64 re_state_sig64(const int* cnt, int n, u64 priority, unsigned char has_lazy)
+{
     int active_n = 0;
     for (int i = n - 1; i >= 0; i--) {
         if (cnt[i] != 0) {
@@ -168,56 +203,65 @@ static inline u32 re_state_sig(const int* cnt, int n, u64 priority, unsigned cha
         }
     }
 
-    if (active_n == 0 && !has_lazy) {
-        return 1;
+    if (!has_lazy && active_n <= 4) {
+        bool fits = true;
+        for (int i = 0; i < active_n; i++) {
+            if (cnt[i] < 0 || cnt[i] > 32767) {
+                fits = false;
+                break;
+            }
+        }
+        if (fits) {
+            u64 packed = (1ULL << 63);
+            for (int i = 0; i < active_n; i++) {
+                packed |= ((u64)(u32)cnt[i]) << (i * 15);
+            }
+            return packed;
+        }
     }
 
-    // FNV-1a with a tiny avalanche; counters are small ints (0..big)
-    u32 h = 2166136261u;
+    // 64-bit FNV-1a + splitmix64 finalizer
+    u64 h = 14695981039346656037ULL;
     for (int i = 0; i < active_n; i++) {
-        h ^= (u32)cnt[i];
-        h *= 16777619u;
-        // mix a bit to decorrelate low variance
-        h ^= h >> 13;
-        h *= 0x9E3779B1u;
+        h ^= (u64)(u32)cnt[i];
+        h *= 1099511628211ULL;
     }
     if (has_lazy) {
-        h ^= (u32)priority;
-        h *= 16777619u;
-        h ^= (u32)(priority >> 32);
-        h *= 0x9E3779B1u;
+        h ^= priority;
+        h *= 1099511628211ULL;
     }
-    if (h == 0)
-        h = 1; // reserve 0 for "empty"
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    h &= ~(1ULL << 63); // disjoint from exact-packed tags
+    if (h == 0) {
+        h = 1; // reserve 0 for empty slot
+    }
     return h;
 }
 
-// Probe up to RE_SEEN_SLOTS 32-bit entries for this pc. If found, return 1.
-// If an empty slot (0), store and return 0. If full, do a deterministic replace.
-static inline int re_seen_hit_or_set(unsigned char* seen, int pc, u32 sig)
+// Probe up to RE_SEEN_SLOTS_64 64-bit entries for this pc (alignment-safe via memcpy).
+static inline int re_seen_hit_or_set64(unsigned char* seen, int pc, u64 sig)
 {
-    // Base pointer to this pc's slot array
-    // Note: seen buffer is allocated with alignof(u32) in runtime.c, so this cast is safe
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wcast-align"
-    u32* slots = (u32*)(seen + ((size_t)pc * RE_SEEN_SLOTS * sizeof(u32)));
-#pragma GCC diagnostic pop
+    unsigned char* base = seen + ((size_t)pc * RE_SEEN_STRIDE);
+    const int nslots = RE_SEEN_SLOTS_64 > 0 ? RE_SEEN_SLOTS_64 : 1;
 
-    // Exact match or empty slot fast path
-    for (int i = 0; i < RE_SEEN_SLOTS; i++) {
-        u32 v = slots[i];
+    for (int i = 0; i < nslots; i++) {
+        u64 v;
+        memcpy(&v, base + ((size_t)i * sizeof(u64)), sizeof(v));
         if (v == sig) {
             return 1; // already visited
         }
         if (v == 0) {
-            slots[i] = sig;
+            memcpy(base + ((size_t)i * sizeof(u64)), &sig, sizeof(sig));
             return 0; // new
         }
     }
 
-    // All slots full with different signatures: replace a slot deterministically
-    int idx = (int)(sig % RE_SEEN_SLOTS);
-    slots[idx] = sig;
+    int idx = (int)(sig % (u64)nslots);
+    memcpy(base + ((size_t)idx * sizeof(u64)), &sig, sizeof(sig));
     return 0;
 }
 
@@ -310,7 +354,7 @@ static enum FisktaErr add_thread_fast(const FisktaReProg* p, ReList* l, int pc, 
 // Ordered epsilon-closure push. Updates best match directly when RI_MATCH is reached.
 // Only consuming instructions (RI_CHAR/RI_ANY/RI_CLASS) are pushed onto l.
 static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int pc, i64 start,
-    i64 pos, unsigned char* seen,
+    i64 pos, unsigned char* seen, u32 lazy_gen,
     i64* best_ms, i64* best_me, u64* best_priority,
     int at_bol, int at_eol, const int* counters, u64 priority, int depth,
     u64* work_count, u64 work_budget)
@@ -349,10 +393,16 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
                 return FISKTA_E_OK;
             }
         }
-        // Dedup by (pc, counter_signature[, priority])
-        u32 sig = re_state_sig(local_counters, counter_count, priority, p->has_lazy);
-        if (re_seen_hit_or_set(seen, pc, sig)) {
-            return FISKTA_E_OK; // Already visited this (pc, state) combination
+        // Exact dominance dedup for counter-free lazy patterns; exact/64-bit dedup for counters.
+        if (lazy_gen != 0) {
+            if (re_lazy_seen_hit_or_set(seen, pc, lazy_gen, start, priority)) {
+                return FISKTA_E_OK;
+            }
+        } else {
+            u64 sig = re_state_sig64(local_counters, counter_count, priority, p->has_lazy);
+            if (re_seen_hit_or_set64(seen, pc, sig)) {
+                return FISKTA_E_OK; // Already visited this (pc, state) combination
+            }
         }
 
         ReInst* i = &p->ins[pc];
@@ -383,7 +433,7 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
             }
 
             // Explore X-branch first (always preferred by compiler's x/y assignment)
-            enum FisktaErr err = add_thread_ordered(p, l, i->x, start, pos, seen,
+            enum FisktaErr err = add_thread_ordered(p, l, i->x, start, pos, seen, lazy_gen,
                 best_ms, best_me, best_priority,
                 at_bol, at_eol, local_counters, prio_x, depth + 1, work_count, work_budget);
             if (err != FISKTA_E_OK) {
@@ -479,12 +529,12 @@ static enum FisktaErr add_thread_ordered(const FisktaReProg* p, ReList* l, int p
     }
 }
 
-static inline u32 next_seen_gen(u32* gen_counter, u32* seen_a, u32* seen_b, int nins)
+static inline u32 next_seen_gen(u32* gen_counter, unsigned char* seen_a, unsigned char* seen_b, size_t clear_bytes)
 {
     u32 g = ++(*gen_counter);
     if (g == 0) {
-        memset(seen_a, 0, (size_t)nins * sizeof(u32));
-        memset(seen_b, 0, (size_t)nins * sizeof(u32));
+        memset(seen_a, 0, clear_bytes);
+        memset(seen_b, 0, clear_bytes);
         *gen_counter = 1;
         return 1;
     }
@@ -573,8 +623,10 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
     }
 
     const int nins = re->nins;
-    const size_t need_seen = (size_t)nins * RE_SEEN_SLOTS * sizeof(u32);
+    const size_t need_seen = (size_t)nins * RE_SEEN_STRIDE;
     const bool fast_mode = (re->counter_count == 0 && !re->has_lazy);
+    const bool lazy_exact_mode = (re->counter_count == 0 && re->has_lazy && sizeof(ReLazySeen) <= RE_SEEN_STRIDE);
+    const size_t gen_clear_bytes = fast_mode ? ((size_t)nins * sizeof(u32)) : need_seen;
 
     ReList curr;
     ReList next;
@@ -594,8 +646,8 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
     bool seen_curr_dirty = false;
 
     if (fast_mode) {
-        memset(seen_curr_u32, 0, (size_t)nins * sizeof(u32));
-        memset(seen_next_u32, 0, (size_t)nins * sizeof(u32));
+        memset(seen_curr_u32, 0, gen_clear_bytes);
+        memset(seen_next_u32, 0, gen_clear_bytes);
     } else {
         seen_clear_bytes(seen_curr, need_seen);
         seen_clear_bytes(seen_next, need_seen);
@@ -810,14 +862,22 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
             enum FisktaErr err;
             if (fast_mode) {
                 if (curr.n == 0) {
-                    gen_curr = next_seen_gen(&gen_counter, seen_curr_u32, seen_next_u32, nins);
+                    gen_curr = next_seen_gen(&gen_counter, seen_curr, seen_next, gen_clear_bytes);
                 }
                 err = add_thread_fast(re, &curr, 0, pos, pos, seen_curr_u32, gen_curr,
                     &best_ms, &best_me, at_bol_cur, at_eol_cur, 0,
                     work_count, work_budget);
+            } else if (lazy_exact_mode) {
+                if (curr.n == 0) {
+                    gen_curr = next_seen_gen(&gen_counter, seen_curr, seen_next, gen_clear_bytes);
+                }
+                err = add_thread_ordered(re, &curr, 0, pos, pos, seen_curr, gen_curr,
+                    &best_ms, &best_me, &best_priority,
+                    at_bol_cur, at_eol_cur, zero_counters, 0ULL, 0,
+                    work_count, work_budget);
             } else {
                 seen_curr_dirty = true;
-                err = add_thread_ordered(re, &curr, 0, pos, pos, seen_curr,
+                err = add_thread_ordered(re, &curr, 0, pos, pos, seen_curr, 0,
                     &best_ms, &best_me, &best_priority,
                     at_bol_cur, at_eol_cur, zero_counters, 0ULL, 0,
                     work_count, work_budget);
@@ -841,7 +901,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
 
         if (curr.n == 0) {
             // No active threads to consume curr_c; advance to next byte
-            if (!fast_mode && seen_curr_dirty) {
+            if (!fast_mode && !lazy_exact_mode && seen_curr_dirty) {
                 seen_clear_bytes(seen_curr, need_seen);
                 seen_curr_dirty = false;
             }
@@ -860,8 +920,8 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
         // Build `next` from `curr` by consuming curr_c
         rlist_clear(&next);
         u32 gen_next = 0;
-        if (fast_mode) {
-            gen_next = next_seen_gen(&gen_counter, seen_curr_u32, seen_next_u32, nins);
+        if (fast_mode || lazy_exact_mode) {
+            gen_next = next_seen_gen(&gen_counter, seen_curr, seen_next, gen_clear_bytes);
         } else {
             seen_clear_bytes(seen_next, need_seen);
         }
@@ -902,6 +962,7 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
                         work_count, work_budget);
                 } else {
                     err = add_thread_ordered(re, &next, pc + 1, st, pos + 1, seen_next,
+                        lazy_exact_mode ? gen_next : 0,
                         &best_ms, &best_me, &best_priority,
                         at_bol_next, at_eol_next, curr.v[i].counters, curr.v[i].priority, 0,
                         work_count, work_budget);
@@ -933,6 +994,14 @@ static enum FisktaErr regex_search_window_forward_from(File* io, RegexScratch* s
             u32* tmpu = seen_curr_u32;
             seen_curr_u32 = seen_next_u32;
             seen_next_u32 = tmpu;
+            unsigned char* tmpb = seen_curr;
+            seen_curr = seen_next;
+            seen_next = tmpb;
+            gen_curr = gen_next;
+        } else if (lazy_exact_mode) {
+            unsigned char* tmpb = seen_curr;
+            seen_curr = seen_next;
+            seen_next = tmpb;
             gen_curr = gen_next;
         } else {
             unsigned char* tmpb = seen_curr;

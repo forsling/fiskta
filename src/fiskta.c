@@ -468,8 +468,20 @@ static void loop_init(LoopState* state, const FisktaRuntimeConfig* config)
     memset(state, 0, sizeof *state);
     state->enabled = config->loop_enabled;
     state->loop_ms = config->loop_ms;
-    state->idle_timeout_ms = config->idle_timeout_ms;
-    state->exec_timeout_ms = config->exec_timeout_ms;
+    if (config->idle_timeout_ms < 0) {
+        state->idle_timeout_ms = -1;
+    } else if (config->idle_timeout_ms > 0 || config->has_idle_timeout) {
+        state->idle_timeout_ms = config->idle_timeout_ms;
+    } else {
+        state->idle_timeout_ms = -1;
+    }
+    if (config->exec_timeout_ms < 0) {
+        state->exec_timeout_ms = -1;
+    } else if (config->exec_timeout_ms > 0 || config->has_exec_timeout) {
+        state->exec_timeout_ms = config->exec_timeout_ms;
+    } else {
+        state->exec_timeout_ms = -1;
+    }
     state->t0_ms = state->last_activity_ms = now_millis();
     state->exit_code = FISKTA_EXIT_OK;
     state->exit_reason = 0;
@@ -533,7 +545,27 @@ static bool loop_should_wait_or_stop(LoopState* state, bool no_new_data, int* ou
             }
             return false; // stop
         }
-        sleep_msec(state->loop_ms);
+        int wait_ms = state->loop_ms;
+        if (wait_ms <= 0) {
+            // Avoid 100% CPU busy-spin while waiting for new data in bare -c mode.
+            u64 cap_ms = 10;
+            if (state->idle_timeout_ms > 0) {
+                u64 elapsed = now - state->last_activity_ms;
+                u64 rem = (u64)state->idle_timeout_ms > elapsed ? (u64)state->idle_timeout_ms - elapsed : 1;
+                if (rem < cap_ms) {
+                    cap_ms = rem;
+                }
+            }
+            if (state->exec_timeout_ms > 0) {
+                u64 elapsed = now - state->t0_ms;
+                u64 rem = (u64)state->exec_timeout_ms > elapsed ? (u64)state->exec_timeout_ms - elapsed : 1;
+                if (rem < cap_ms) {
+                    cap_ms = rem;
+                }
+            }
+            wait_ms = cap_ms > 0 ? (int)cap_ms : 1;
+        }
+        sleep_msec(wait_ms);
         return true; // wait & continue
     }
     return false; // have work, go execute

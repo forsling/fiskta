@@ -20,31 +20,19 @@
 #include "fiskta_types.h"
 #include "regex_prog.h"
 
-// Regex VM thread state
+// Regex VM thread state (completes opaque `ReThread` declared in fiskta_types.h)
 //
 // Fields:
 //   pc: program counter (instruction index)
 //   start: match start offset
 //   counters[]: bounded quantifier state (e.g., {n,m} on groups)
 //   priority: bit-path encoding of SPLIT decisions (lower = higher priority)
-typedef struct ReThread {
+struct ReThread {
     int pc;
     i64 start;
     int counters[MAX_RE_COUNTERS];
     u64 priority;
-} ReThread;
-
-// Preallocated scratch for regex VM execution.
-// Caller owns all pointed-to memory; lifetime must cover the search call.
-typedef struct RegexScratch {
-    ReThread* curr;
-    ReThread* next;
-    int cap; // capacity in ReThread entries for curr/next each
-    u64 work_budget; // max thread enqueues per search (prevents step-count explosion)
-    unsigned char* seen_curr;
-    unsigned char* seen_next;
-    size_t seen_bytes; // bytes available in seen_* (must be >= nins * RE_SEEN_SLOTS * sizeof(u32))
-} RegexScratch;
+};
 
 // Regex search in file window [win_lo, win_hi)
 //

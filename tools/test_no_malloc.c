@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(FISKTA_FW_WIN) || defined(MAX_RE_COUNTERS) || defined(RE_SEEN_SLOTS)
+#error "fiskta.h must not transitively include internal fileio/regex headers"
+#endif
+
 void* __real_malloc(size_t n);
 void* __real_calloc(size_t count, size_t n);
 void* __real_realloc(void* p, size_t n);
@@ -119,6 +123,87 @@ static int run_case(const Case* c, bool quiet)
     return 0;
 }
 
+typedef struct {
+    char buf[64];
+    size_t len;
+} CaptureBuf;
+
+static void capture_output(const void* data, size_t len, void* userdata)
+{
+    CaptureBuf* c = (CaptureBuf*)userdata;
+    size_t avail = sizeof(c->buf) - c->len;
+    size_t copy = len < avail ? len : avail;
+    if (copy > 0) {
+        memcpy(c->buf + c->len, data, copy);
+        c->len += copy;
+    }
+}
+
+static int test_zero_init_runtime_config(bool quiet)
+{
+    const char* raw[] = { "find", "bar", "take", "3b" };
+    FisktaString toks[4];
+    for (int i = 0; i < 4; ++i) {
+        toks[i].bytes = raw[i];
+        toks[i].len = strlen(raw[i]);
+    }
+
+    FisktaBuildOptions opts = { 0 };
+    FisktaRuntimeRequirements req;
+    if (fiskta_program_requirements(4, toks, &opts, &req) != FISKTA_EXIT_OK) {
+        printf("[FAIL] zero-init-config: requirements failed\n");
+        return 1;
+    }
+
+    void* arena = malloc(req.arena_bytes);
+    if (!arena) {
+        printf("[FAIL] zero-init-config: malloc failed\n");
+        return 1;
+    }
+
+    FisktaProgram prog;
+    FisktaRuntimeBuffers buffers;
+    int rc = fiskta_build_program(4, toks, &opts, &prog, arena, req.arena_bytes, &buffers);
+    if (rc != FISKTA_EXIT_OK) {
+        printf("[FAIL] zero-init-config: build rc=%d\n", rc);
+        free(arena);
+        return 1;
+    }
+
+    // Zero-initialized FisktaRuntimeConfig must run normally (not immediately time out).
+    CaptureBuf cap = { 0 };
+    FisktaRuntimeConfig cfg = { 0 };
+    cfg.output_callback = capture_output;
+    cfg.output_userdata = &cap;
+
+    const unsigned char input[] = "foo bar baz";
+    rc = fiskta_runtime_execute_buffer(&prog, input, sizeof(input) - 1, &buffers, &cfg);
+    if (rc != FISKTA_EXIT_OK || cap.len != 3 || memcmp(cap.buf, "bar", 3) != 0) {
+        printf("[FAIL] zero-init-config: rc=%d len=%zu\n", rc, cap.len);
+        free(arena);
+        return 1;
+    }
+
+    // Explicit 0 ms exec timeout still returns FISKTA_EXIT_TIMEOUT.
+    FisktaRuntimeConfig cfg_to = { 0 };
+    cfg_to.has_exec_timeout = true;
+    cfg_to.exec_timeout_ms = 0;
+    cfg_to.output_callback = capture_output;
+    cfg_to.output_userdata = &cap;
+    rc = fiskta_runtime_execute_buffer(&prog, input, sizeof(input) - 1, &buffers, &cfg_to);
+    free(arena);
+    if (rc != FISKTA_EXIT_TIMEOUT) {
+        printf("[FAIL] zero-init-config: explicit 0ms timeout rc=%d (expected %d)\n",
+            rc, FISKTA_EXIT_TIMEOUT);
+        return 1;
+    }
+
+    if (!quiet) {
+        printf("[PASS] zero-init-config\n");
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     bool quiet = argc > 1 && (strcmp(argv[1], "--quiet") == 0 || strcmp(argv[1], "-q") == 0);
@@ -127,6 +212,8 @@ int main(int argc, char** argv)
     for (int i = 0; i < total; ++i) {
         failed += run_case(&k_cases[i], quiet);
     }
+    total += 1;
+    failed += test_zero_init_runtime_config(quiet);
     printf("\nNo-malloc tests: %d/%d passed, %d failed\n", total - failed, total, failed);
     return failed ? 1 : 0;
 }

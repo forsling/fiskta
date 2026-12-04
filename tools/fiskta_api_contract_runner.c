@@ -7,6 +7,7 @@
 
 #include "fiskta.h"
 #include "fiskta_types.h"
+#include "regex_vm.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

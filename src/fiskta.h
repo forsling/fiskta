@@ -8,13 +8,12 @@
 //
 // For library users, this is the single header to include.
 //
-// Internal organization:
+// Public headers:
+//   - fiskta.h: Public API (this file)
 //   - fiskta_types.h: Core types, enums, data structures
-//   - engine.h: VM execution internals
-//   - fileio.h: I/O buffering and streaming
 //
-// Core subsystems (fileio, search_literal, regex_vm, regex_prog) are
-// pure libraries usable without this runtime layer.
+// Internal headers (not part of the public library ABI):
+//   - engine.h, fileio.h, regex_vm.h, regex_prog.h, search_literal.h, location.h, parse.h
 
 #pragma once
 
@@ -51,7 +50,6 @@
 #endif // FISKTA_API
 
 #include "fiskta_types.h"
-#include "regex_vm.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -94,12 +92,19 @@ typedef void (*FisktaOutputCallback)(const void* data, size_t len, void* userdat
 /*************************
  * RUNTIME CONFIGURATION *
  *************************/
+// Zero-initialization (`FisktaRuntimeConfig cfg = {0};`) is safe and selects
+// defaults: one-shot execution, no timeouts, output to stdout.
+// Positive timeout values enable that timeout automatically. To request an
+// explicit 0 ms timeout (e.g. CLI `-u 0` or `--for 0`), also set the
+// corresponding `has_*_timeout = true` flag. Negative values always disable.
 typedef struct {
     i32 loop_ms; // Delay between loop iterations in ms (0 = tight loop)
     bool loop_enabled; // Enable continue/loop mode
     bool ignore_loop_failures; // Keep looping even when clauses fail
-    i32 idle_timeout_ms; // Stop after idle period: -1 = disabled, 0 = immediate, >0 = ms
-    i32 exec_timeout_ms; // Stop after total time: -1 = disabled, >=0 = ms
+    i32 idle_timeout_ms; // Idle timeout in ms (>0 enables; 0 requires has_idle_timeout; <0 disables)
+    i32 exec_timeout_ms; // Total timeout in ms (>0 enables; 0 requires has_exec_timeout; <0 disables)
+    bool has_idle_timeout; // Enable explicit 0 ms idle timeout when idle_timeout_ms == 0
+    bool has_exec_timeout; // Enable explicit 0 ms execution timeout when exec_timeout_ms == 0
     FisktaOutputCallback output_callback; // Optional output handler (NULL = use stdout)
     void* output_userdata;
 } FisktaRuntimeConfig;

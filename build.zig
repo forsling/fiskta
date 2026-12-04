@@ -312,24 +312,6 @@ pub fn build(b: *std.Build) !void {
             b.fmt("{s}/fiskta_types.h", .{include_dir}),
         });
         release_step.dependOn(&copy_fiskta_types.step);
-        const copy_regex_vm = b.addSystemCommand(&.{
-            "cp",
-            "src/regex_vm.h",
-            b.fmt("{s}/regex_vm.h", .{include_dir}),
-        });
-        release_step.dependOn(&copy_regex_vm.step);
-        const copy_regex_prog = b.addSystemCommand(&.{
-            "cp",
-            "src/regex_prog.h",
-            b.fmt("{s}/regex_prog.h", .{include_dir}),
-        });
-        release_step.dependOn(&copy_regex_prog.step);
-        const copy_fileio = b.addSystemCommand(&.{
-            "cp",
-            "src/fileio.h",
-            b.fmt("{s}/fileio.h", .{include_dir}),
-        });
-        release_step.dependOn(&copy_fileio.step);
 
         const cli_cmd = createBuildStep(
             b,

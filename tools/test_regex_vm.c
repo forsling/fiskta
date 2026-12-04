@@ -491,10 +491,22 @@ static void test_vm_regressions(unsigned char* sbuf)
             1000000, FISKTA_E_OK, 26, 34);
         run_test("prefilter-startset-3", &io_prefilter, "(PANIC|FATAL|CRITICAL)", DIR_FWD, 0, 35,
             1000000, FISKTA_E_OK, 26, 34);
+        // Exact lazy dominance dedup & multi-counter 64-bit exact packing
+        run_test("dedup-lazy-multi", &io_multi_hit, "foo.*?CRITICAL.*?CRITICAL", DIR_FWD, 0, 26,
+            1000000, FISKTA_E_OK, 0, 25);
+        run_test("dedup-lazy-shortest", &io_multi_hit, "foo.*?CRITICAL", DIR_FWD, 0, 26,
+            1000000, FISKTA_E_OK, 0, 12);
         io_close(&io_ababa);
         io_close(&io_prefilter);
         io_close(&io_multi_hit);
         io_close(&io_multiline);
+    }
+
+    File io_cnt;
+    if (io_open_buffer(&io_cnt, (const unsigned char*)"xxaabbbccddyy", 13, sbuf, SEARCH_BUF_CAP) == FISKTA_E_OK) {
+        run_test("dedup-4counters-exact", &io_cnt, "a{2,3}b{2,3}c{2,4}d{2,3}", DIR_FWD, 0, 13,
+            1000000, FISKTA_E_OK, 2, 11);
+        io_close(&io_cnt);
     }
 
     io_close(&io_aab);

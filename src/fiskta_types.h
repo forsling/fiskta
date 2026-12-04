@@ -102,6 +102,21 @@ typedef struct {
 
 typedef struct FisktaReProg FisktaReProg;
 
+// Opaque NFA thread element; full layout is internal to the regex VM.
+typedef struct ReThread ReThread;
+
+// Preallocated scratch carrier for regex VM execution.
+// Populated by fiskta_build_program() with pointers into the caller's arena.
+typedef struct RegexScratch {
+    ReThread* curr;
+    ReThread* next;
+    int cap; // capacity in ReThread entries for curr/next each
+    u64 work_budget; // max thread enqueues per search (prevents step-count explosion)
+    unsigned char* seen_curr;
+    unsigned char* seen_next;
+    size_t seen_bytes; // bytes available in seen_*
+} RegexScratch;
+
 typedef struct {
     i64 lo, hi; // half-open [lo, hi)
     bool active;

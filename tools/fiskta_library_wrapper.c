@@ -493,6 +493,8 @@ int main(int argc, char** argv)
         .ignore_loop_failures = ignore_loop_failures,
         .idle_timeout_ms = idle_timeout_ms,
         .exec_timeout_ms = exec_timeout_ms,
+        .has_idle_timeout = (idle_timeout_ms >= 0),
+        .has_exec_timeout = (exec_timeout_ms >= 0),
         .output_callback = output_to_stdout,
         .output_userdata = NULL
     };
