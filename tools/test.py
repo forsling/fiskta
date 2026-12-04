@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Standard library only: subprocess, hashlib, json, argparse, pathlib, sys, os, textwrap
-import subprocess, sys, os, hashlib, argparse, json
+import subprocess, sys, os, hashlib, argparse, json, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2994,6 +2994,17 @@ def tests():
              extra_args=["--continue","1ms","-u","2ms"],
              expect=dict(stdout="a", exit=0)),
 
+        # Loop throttle/idle sleeps must be capped at shorter --for / -u deadlines
+        dict(id="loop-016-for-deadline-caps-delay",
+             tokens=["take","+1b"], input_file="-", stdin=b"x",
+             extra_args=["-c","2000ms","--for","15ms"],
+             expect=dict(stdout="x", exit=2, max_ms=500)),
+
+        dict(id="loop-017-idle-deadline-caps-delay",
+             tokens=["take","+1b"], input_file="-", stdin=b"x",
+             extra_args=["-c","2000ms","-u","15ms"],
+             expect=dict(stdout="x", exit=0, max_ms=500)),
+
         # ---------- Slow iterative mode tests ----------
         # Follow emulation: processes existing data first (using THEN skip to EOF)
         dict(id="loop-slow-follow-001-existing-data",
@@ -3650,13 +3661,17 @@ def main():
             in_path = "-"
         else:
             in_path = str(FIX / in_name)
+        t0 = time.monotonic()
         code, out, err = run(exe, tokens, in_path, stdin_data, extra_args)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
         ok_stdout, stdout_why = expect_stdout(out, t["expect"])
         ok_stderr, stderr_why = expect_stderr(err, t["expect"])
         ok_exit = (code == t["expect"]["exit"] or
                    ("alt_exit" in t["expect"] and code == t["expect"]["alt_exit"]))
+        max_ms = t["expect"].get("max_ms")
+        ok_time = (max_ms is None or elapsed_ms <= max_ms)
 
-        if ok_stdout and ok_stderr and ok_exit:
+        if ok_stdout and ok_stderr and ok_exit and ok_time:
             if not args.quiet:
                 print(f"[PASS] {tid}")
             if args.show_stderr and err:
@@ -3666,6 +3681,8 @@ def main():
             print(f"[FAIL] {tid}")
             if not ok_exit:
                 print(f"  exit: want {t['expect']['exit']}, got {code}")
+            if not ok_time:
+                print(f"  elapsed: {elapsed_ms:.1f} ms exceeded max_ms={max_ms}")
             if not ok_stdout:
                 print(f"  {stdout_why}")
             if not ok_stderr:

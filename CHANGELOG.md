@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Performance
+
+- **Regex VM & prefiltering**: Added zero-allocation compile-time analysis (pure literals, mandatory contiguous literals, `^` anchor skips, start-byte sets with 2/3-byte SWAR scans) and a generation-stamped counter-free NFA fast path, delivering 25×–120× faster regex scans on large files and eliminating `O(N²)` re-reads in backward regex search.
+- **File I/O & continue mode**: Added a cached sliding read window with zero-copy `io_view_at()` (zero-copy `FILE_MODE_MEMORY`, POSIX `pread()`, in-RAM spooling for small `stdin`), incremental cache invalidation across `--continue` iterations (~80× faster streaming loops), local fast-path `line-start`/`line-end` scanning, and 64-bit ASCII SWAR character stepping.
+- **Literal search**: Added SIMD-backed `memchr`/`memrchr` anchoring (including 1-byte fast path) and adaptive read chunking, cutting cold-start RSS and page faults on near-cursor matches by ~4×–10×.
+
 ### Navigation
 
 - `skip to` now stops at the active view edge when a valid offset overshoots.
@@ -17,11 +23,33 @@
 
 - `FisktaRuntimeBuffers` layout changed: the seven flat regex fields (thread
   lists, seen tables, capacity, work budget) were consolidated into one
-  `RegexScratch regex` member. Consumers must rebuild against the new headers;
-  there is no ABI compatibility with the previous layout.
-- Shipped headers now include `regex_vm.h`, `regex_prog.h`, and `fileio.h` (in
-  addition to `fiskta.h` and `fiskta_types.h`) so that including `fiskta.h`
-  compiles against the installed `dist/include/`.
+  `RegexScratch regex` member using an opaque `ReThread` forward declaration.
+  Consumers must rebuild against the new headers; there is no ABI compatibility
+  with the previous layout.
+- `FisktaRuntimeConfig` zero-initialization (`FisktaRuntimeConfig cfg = {0};`)
+  now safely disables timeouts instead of timing out immediately; explicit 0 ms
+  timeouts are requested via `has_idle_timeout` / `has_exec_timeout`.
+- `fiskta_program_requirements()` and `fiskta_build_program()` are now strictly
+  heap-free with exact arena sizing, verified by a dedicated no-malloc test.
+- Closed public header boundary: `fiskta.h` now includes only `fiskta_types.h`,
+  and release packages ship only `fiskta.h` and `fiskta_types.h`.
+
+### Bug fixes
+
+- Fixed regex VM skipping valid matches after overlapping partial prefixes,
+  evaluating `^`/`$` anchors at the wrong byte position, and failing large
+  legitimate files due to prefilter-less work-budget exhaustion.
+- Replaced 32-bit probabilistic regex state deduplication with exact dominance
+  pruning for counter-free lazy patterns and exact-packed / 64-bit signatures
+  for bounded-quantifier counters.
+- Fixed regex compiler bugs (`{0,m}`, `{n,0}`, `[...]` character class
+  scanning, escape handling, and nested `(...)+` instruction blowup).
+- Fixed buffered `stdout` flush errors returning exit 0, ordered `fail` stderr
+  output after flushed `stdout`, and kept stack-protector hardening intact.
+- Fixed loop throttle and idle sleeps overriding shorter `--for` / `-u`
+  deadlines, and eliminated 100% CPU busy-spin on idle waits in bare `-c` mode.
+- Hardened CLI ops loading, offset/label parsing, `-c` interval lookahead
+  overflow, and rejected `\c` cursor marks outside `print`/`echo`.
 
 ## 2.1 (2026-03-12)
 

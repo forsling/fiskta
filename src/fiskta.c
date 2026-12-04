@@ -522,6 +522,36 @@ static void loop_compute_window(LoopState* state, File* io, i64* lo, i64* hi, bo
     }
 }
 
+static int cap_sleep_for_deadlines(const LoopState* state, int requested_ms, bool include_idle)
+{
+    if (requested_ms <= 0) {
+        return 0;
+    }
+    u64 now = now_millis();
+    u64 cap = (u64)requested_ms;
+    if (state->exec_timeout_ms >= 0) {
+        u64 elapsed = now - state->t0_ms;
+        if (elapsed >= (u64)state->exec_timeout_ms) {
+            return 0;
+        }
+        u64 rem = (u64)state->exec_timeout_ms - elapsed;
+        if (rem < cap) {
+            cap = rem;
+        }
+    }
+    if (include_idle && state->idle_timeout_ms >= 0) {
+        u64 elapsed = now - state->last_activity_ms;
+        if (elapsed >= (u64)state->idle_timeout_ms) {
+            return 0;
+        }
+        u64 rem = (u64)state->idle_timeout_ms - elapsed;
+        if (rem < cap) {
+            cap = rem;
+        }
+    }
+    return (int)cap;
+}
+
 static bool loop_should_wait_or_stop(LoopState* state, bool no_new_data, int* out_exit_reason)
 {
     if (out_exit_reason) {
@@ -545,27 +575,13 @@ static bool loop_should_wait_or_stop(LoopState* state, bool no_new_data, int* ou
             }
             return false; // stop
         }
-        int wait_ms = state->loop_ms;
-        if (wait_ms <= 0) {
-            // Avoid 100% CPU busy-spin while waiting for new data in bare -c mode.
-            u64 cap_ms = 10;
-            if (state->idle_timeout_ms > 0) {
-                u64 elapsed = now - state->last_activity_ms;
-                u64 rem = (u64)state->idle_timeout_ms > elapsed ? (u64)state->idle_timeout_ms - elapsed : 1;
-                if (rem < cap_ms) {
-                    cap_ms = rem;
-                }
-            }
-            if (state->exec_timeout_ms > 0) {
-                u64 elapsed = now - state->t0_ms;
-                u64 rem = (u64)state->exec_timeout_ms > elapsed ? (u64)state->exec_timeout_ms - elapsed : 1;
-                if (rem < cap_ms) {
-                    cap_ms = rem;
-                }
-            }
-            wait_ms = cap_ms > 0 ? (int)cap_ms : 1;
+        // Avoid 100% CPU busy-spin when loop_ms == 0, and never sleep past
+        // remaining idle or execution deadlines.
+        int base_ms = state->loop_ms > 0 ? state->loop_ms : 10;
+        int wait_ms = cap_sleep_for_deadlines(state, base_ms, /*include_idle=*/true);
+        if (wait_ms > 0) {
+            sleep_msec(wait_ms);
         }
-        sleep_msec(wait_ms);
         return true; // wait & continue
     }
     return false; // have work, go execute
@@ -1082,10 +1098,14 @@ static int run_loop(const FisktaProgram* prog, File* io,
             break;
         }
 
-        // Throttle between iterations
+        // Throttle between iterations, capped to remaining exec/idle deadlines
         if (loop_state.loop_ms > 0) {
-            sleep_msec(loop_state.loop_ms);
-            io_invalidate_cache(io);
+            bool at_eof = (loop_state.vm.cursor >= io_size(io));
+            int wait_ms = cap_sleep_for_deadlines(&loop_state, loop_state.loop_ms, /*include_idle=*/at_eof);
+            if (wait_ms > 0) {
+                sleep_msec(wait_ms);
+                io_invalidate_cache(io);
+            }
         }
         // Honor --for (exec timeout)
         reason = 0;

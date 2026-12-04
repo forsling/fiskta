@@ -77,11 +77,19 @@ fi
 
 echo ""
 
-# Verify headers are present
+# Verify public headers are present and no internal headers leaked
 for platform in fiskta-linux-x86_64 fiskta-linux-x86_64-musl fiskta-macos-arm64 fiskta-windows-x86_64; do
+    inc_dir="$RELEASE_DIR/$platform/include"
     for header in fiskta.h fiskta_types.h; do
-        if [ ! -f "$RELEASE_DIR/$platform/include/$header" ]; then
-            echo "error: missing $RELEASE_DIR/$platform/include/$header" >&2
+        if [ ! -f "$inc_dir/$header" ]; then
+            echo "error: missing $inc_dir/$header" >&2
+            exit 1
+        fi
+    done
+    for existing in "$inc_dir"/*.h; do
+        base=$(basename "$existing")
+        if [ "$base" != "fiskta.h" ] && [ "$base" != "fiskta_types.h" ]; then
+            echo "error: unexpected internal header in release: $existing" >&2
             exit 1
         fi
     done

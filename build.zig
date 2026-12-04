@@ -300,18 +300,12 @@ pub fn build(b: *std.Build) !void {
         try std.fs.cwd().makePath(lib_dir);
         try std.fs.cwd().makePath(include_dir);
 
-        const copy_fiskta = b.addSystemCommand(&.{
-            "cp",
-            "src/fiskta.h",
-            b.fmt("{s}/fiskta.h", .{include_dir}),
+        const copy_headers = b.addSystemCommand(&.{
+            "sh",
+            "-c",
+            b.fmt("rm -f \"{s}\"/*.h && cp src/fiskta.h src/fiskta_types.h \"{s}/\"", .{ include_dir, include_dir }),
         });
-        release_step.dependOn(&copy_fiskta.step);
-        const copy_fiskta_types = b.addSystemCommand(&.{
-            "cp",
-            "src/fiskta_types.h",
-            b.fmt("{s}/fiskta_types.h", .{include_dir}),
-        });
-        release_step.dependOn(&copy_fiskta_types.step);
+        release_step.dependOn(&copy_headers.step);
 
         const cli_cmd = createBuildStep(
             b,
