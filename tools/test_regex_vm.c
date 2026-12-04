@@ -459,6 +459,44 @@ static void test_vm_regressions(unsigned char* sbuf)
     run_test("vm-bwd-shared-work-budget", &io_budget, ".+?", DIR_BWD, 0, 200,
         200, FISKTA_E_CAPACITY, 0, 0);
 
+    // Prefilter edge cases: overlapping literals in DIR_BWD, prefix+BOL, inner-lit multi-hit,
+    // multiline inner-lit, and 2/3-byte start-set alternations.
+    File io_ababa, io_prefilter, io_multi_hit, io_multiline;
+    if (io_open_buffer(&io_ababa, (const unsigned char*)"ababa", 5, sbuf, SEARCH_BUF_CAP) == FISKTA_E_OK
+        && io_open_buffer(&io_prefilter, (const unsigned char*)"mid 2026 line\n2026 target CRITICAL\n", 35, sbuf, SEARCH_BUF_CAP) == FISKTA_E_OK
+        && io_open_buffer(&io_multi_hit, (const unsigned char*)"foo CRITICAL bar CRITICAL\n", 26, sbuf, SEARCH_BUF_CAP) == FISKTA_E_OK
+        && io_open_buffer(&io_multiline, (const unsigned char*)"alpha\nbeta CRITICAL\n", 20, sbuf, SEARCH_BUF_CAP) == FISKTA_E_OK) {
+        // Overlapping literal backward matches oracle non-overlapping forward replay ([0,3))
+        run_test("prefilter-bwd-overlap-aba", &io_ababa, "aba", DIR_BWD, 0, 5,
+            1000000, FISKTA_E_OK, 0, 3);
+        // Non-overlapping literal backward matches rightmost occurrence
+        run_test("prefilter-bwd-nonoverlap", &io_multi_hit, "CRITICAL", DIR_BWD, 0, 26,
+            1000000, FISKTA_E_OK, 17, 25);
+        // Anchored prefix skips mid-line occurrences
+        run_test("prefilter-bol-prefix", &io_prefilter, "^2026", DIR_FWD, 0, 35,
+            1000000, FISKTA_E_OK, 14, 18);
+        // Anchored + inner literal single-line skip
+        run_test("prefilter-bol-inner-lit", &io_prefilter, "^2026.*CRITICAL", DIR_FWD, 0, 35,
+            1000000, FISKTA_E_OK, 14, 34);
+        // Inner literal appears twice on the same line; only the second satisfies the prefix
+        run_test("prefilter-inner-lit-second-hit", &io_multi_hit, "bar.*CRITICAL", DIR_FWD, 0, 26,
+            1000000, FISKTA_E_OK, 13, 25);
+        // Multiline pattern with inner literal
+        run_test("prefilter-multiline-inner-lit", &io_multiline, "alpha\\nbeta.*CRITICAL", DIR_FWD, 0, 20,
+            1000000, FISKTA_E_OK, 0, 19);
+        run_test("prefilter-multiline-inner-miss", &io_multiline, "alpha\\nbeta.*MISSING", DIR_FWD, 0, 20,
+            1000000, FISKTA_E_NO_MATCH, 0, 0);
+        // 2-byte and 3-byte start-set SWAR scans
+        run_test("prefilter-startset-2", &io_prefilter, "(CRITICAL|FATAL)", DIR_FWD, 0, 35,
+            1000000, FISKTA_E_OK, 26, 34);
+        run_test("prefilter-startset-3", &io_prefilter, "(PANIC|FATAL|CRITICAL)", DIR_FWD, 0, 35,
+            1000000, FISKTA_E_OK, 26, 34);
+        io_close(&io_ababa);
+        io_close(&io_prefilter);
+        io_close(&io_multi_hit);
+        io_close(&io_multiline);
+    }
+
     io_close(&io_aab);
     io_close(&io_aaab);
     io_close(&io_ababx);

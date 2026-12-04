@@ -89,6 +89,7 @@ typedef struct File {
     union {
         struct {
             FILE* f;
+            int fd;
         } disk;
         struct {
             const unsigned char* data;
@@ -97,9 +98,12 @@ typedef struct File {
         } mem;
     };
     i64 size;
-    // one reusable buffer for searching
+    // one reusable buffer for searching and read caching
     unsigned char* buf;
     size_t buf_cap; // allocate once, e.g., max(FW_WIN, BK_BLK + OVERLAP_MAX)
+    // Valid cached byte range [buf_lo, buf_hi) in `buf` (disk mode only)
+    i64 buf_lo;
+    i64 buf_hi;
 
     LineBlockIdx line_idx[IDX_MAX_BLOCKS];
     u64 line_idx_gen;
@@ -112,9 +116,18 @@ enum FisktaErr io_open_buffer(File* io, const unsigned char* data, size_t len,
     unsigned char* search_buf, size_t search_buf_cap);
 void io_close(File* io);
 void io_reset_full(File* io);
+void io_invalidate_cache(File* io);
+void io_set_size(File* io, i64 new_size);
 
 // Helper to read from a specific offset (abstracts disk vs memory)
 enum FisktaErr io_read_at(File* io, i64 offset, unsigned char* dest, size_t requested, size_t* actual_out);
+
+// Zero-copy view of bytes starting at `offset`.
+// In memory mode, returns a direct pointer into `mem.data` (up to `max_len`).
+// In disk mode, serves from the cached `[buf_lo, buf_hi)` window when at least
+// `min_len` bytes are already resident; otherwise refills `buf` with up to `max_len` bytes.
+enum FisktaErr io_view_at(File* io, i64 offset, size_t min_len, size_t max_len,
+    const unsigned char** ptr_out, size_t* avail_out);
 
 static inline i64 io_size(const File* io) { return io->size; }
 

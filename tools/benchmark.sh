@@ -84,7 +84,7 @@ fi
     # Binary files for throughput testing
     dd if=/dev/urandom of="$BENCH_DIR/10MB.bin" bs=1M count=10 2>/dev/null
 
-    # Log file with realistic error patterns
+    # Log file with realistic error patterns plus a unique marker at EOF for full-scan benchmarks
     perl -e '
         for my $i (1..50000) {
             my @levels = ("ERROR", "WARN", "INFO");
@@ -92,6 +92,7 @@ fi
             my $user = "user" . int(rand(1000));
             print "2024-01-15 12:34:56 [$level] Connection timeout user=$user\@example.com host=server$i\n";
         }
+        print "2024-01-15 12:35:00 [CRITICAL] Fatal crash user=admin99\@prod.org host=server50001\n";
     ' > "$BENCH_DIR/logs.txt"
 
     # Config file with 500 services for complex navigation testing
@@ -355,6 +356,41 @@ if [ "$SUMMARY_ONLY" -eq 0 ]; then
 fi
 core_samples+=("$time")
 
+search+=("$(run_bench "Find literal (full scan)" "$FISKTA" --input "$BENCH_DIR/logs.txt" -- find CRITICAL take to line-end)")
+IFS='|' read -r name time mem f1 f2 <<< "${search[-1]}"
+if [ "$SUMMARY_ONLY" -eq 0 ]; then
+    print_result "Search" "$name" "$time" "$mem" "$f1"
+fi
+core_samples+=("$time")
+
+search+=("$(run_bench "Regex literal (full scan)" "$FISKTA" --input "$BENCH_DIR/logs.txt" -- find:re CRITICAL take to line-end)")
+IFS='|' read -r name time mem f1 f2 <<< "${search[-1]}"
+if [ "$SUMMARY_ONLY" -eq 0 ]; then
+    print_result "Search" "$name" "$time" "$mem" "$f1"
+fi
+core_samples+=("$time")
+
+search+=("$(run_bench "Regex inner-lit (full scan)" "$FISKTA" --input "$BENCH_DIR/logs.txt" -- "find:re" "[a-z0-9]+@prod\\.org" take to match-end)")
+IFS='|' read -r name time mem f1 f2 <<< "${search[-1]}"
+if [ "$SUMMARY_ONLY" -eq 0 ]; then
+    print_result "Search" "$name" "$time" "$mem" "$f1"
+fi
+core_samples+=("$time")
+
+search+=("$(run_bench "Regex alt (full scan)" "$FISKTA" --input "$BENCH_DIR/logs.txt" -- "find:re" "(CRITICAL|FATAL)" take to line-end)")
+IFS='|' read -r name time mem f1 f2 <<< "${search[-1]}"
+if [ "$SUMMARY_ONLY" -eq 0 ]; then
+    print_result "Search" "$name" "$time" "$mem" "$f1"
+fi
+core_samples+=("$time")
+
+search+=("$(run_bench "Regex backward (many matches)" "$FISKTA" --input "$BENCH_DIR/logs.txt" -- skip to EOF find:re to BOF ERROR take to line-end)")
+IFS='|' read -r name time mem f1 f2 <<< "${search[-1]}"
+if [ "$SUMMARY_ONLY" -eq 0 ]; then
+    print_result "Search" "$name" "$time" "$mem" "$f1"
+fi
+core_samples+=("$time")
+
 # ============================================================
 # COMPLEX NAVIGATION TESTS (realistic jumpy programs)
 # ============================================================
@@ -416,6 +452,14 @@ core_samples+=("$time")
 
 # Test 4: Backward navigation with context
 complex+=("$(run_bench "Back navigation + extract" "$FISKTA" --input "$BENCH_DIR/logs.txt" -- skip to EOF find to BOF ERROR skip to line-start take 1l)")
+IFS='|' read -r name time mem f1 f2 <<< "${complex[-1]}"
+if [ "$SUMMARY_ONLY" -eq 0 ]; then
+    print_result "Complex" "$name" "$time" "$mem" "$f1"
+fi
+core_samples+=("$time")
+
+# Test 5: Continue-mode streaming across 500 services
+complex+=("$(run_bench "Continue loop (500 services)" "$FISKTA" --input "$BENCH_DIR/services.conf" -c 0ms -u 0ms -- find "[service_" take to line-end OR skip to EOF)")
 IFS='|' read -r name time mem f1 f2 <<< "${complex[-1]}"
 if [ "$SUMMARY_ONLY" -eq 0 ]; then
     print_result "Complex" "$name" "$time" "$mem" "$f1"

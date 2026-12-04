@@ -1,4 +1,9 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 199309L
+#endif
 #include "util.h"
 #include <ctype.h>
 #include <errno.h>
@@ -118,6 +123,38 @@ void sleep_msec(int msec)
     req.tv_nsec = (long)(msec % 1000) * 1000000L;
     while (nanosleep(&req, &req) == -1 && errno == EINTR) {
     }
+#endif
+}
+
+const unsigned char* fiskta_memrchr(const unsigned char* buf, unsigned char ch, size_t len)
+{
+    if (!buf || len == 0) {
+        return NULL;
+    }
+#if defined(__GLIBC__) || defined(__linux__)
+    return (const unsigned char*)memrchr(buf, (int)ch, len);
+#else
+    u64 mask = (u64)ch * 0x0101010101010101ULL;
+    while (len >= 8) {
+        len -= 8;
+        u64 w;
+        memcpy(&w, buf + len, 8);
+        u64 x = w ^ mask;
+        if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) {
+            for (size_t i = 8; i > 0; --i) {
+                if (buf[len + i - 1] == ch) {
+                    return buf + len + i - 1;
+                }
+            }
+        }
+    }
+    while (len > 0) {
+        --len;
+        if (buf[len] == ch) {
+            return buf + len;
+        }
+    }
+    return NULL;
 #endif
 }
 

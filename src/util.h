@@ -21,6 +21,7 @@ size_t safe_align(size_t x, size_t align);
 int add_overflow(size_t a, size_t b, size_t* out);
 int mul_overflow(size_t a, size_t b, size_t* out);
 void sleep_msec(int msec);
+const unsigned char* fiskta_memrchr(const unsigned char* buf, unsigned char ch, size_t len);
 
 // Clamp value to range [lo, hi]
 static inline i64 clamp64(i64 x, i64 lo, i64 hi)

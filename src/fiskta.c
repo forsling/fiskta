@@ -451,8 +451,8 @@ static void refresh_file_size(File* io)
     int fd = fileno(io->disk.f);
     struct stat st;
     if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-        // Regular file: we can refresh size without disturbing FILE* position
-        io->size = (i64)st.st_size;
+        // Regular file: update size and invalidate only affected cache entries
+        io_set_size(io, (i64)st.st_size);
     }
 }
 
@@ -582,8 +582,6 @@ static IterResult execute_program_iteration(const FisktaProgram* prg, File* io,
     char* clause_inline, i32 inline_slots_total,
     i64 data_lo, i64 data_hi, const FisktaRuntimeConfig* cfg)
 {
-    io_reset_full(io);
-
     FisktaVM local_vm;
     FisktaVM* vm_exec = vm ? vm : &local_vm;
     if (!vm) {
@@ -658,16 +656,20 @@ static IterResult execute_program_iteration(const FisktaProgram* prg, File* io,
                         i64 offset = start;
                         i64 remaining = end - start;
                         while (remaining > 0) {
-                            size_t chunk_size = (remaining > (i64)io->buf_cap) ? io->buf_cap : (size_t)remaining;
-                            size_t n;
-                            e = io_read_at(io, offset, io->buf, chunk_size, &n);
+                            size_t chunk_size = ((u64)remaining > (u64)SIZE_MAX) ? SIZE_MAX : (size_t)remaining;
+                            if (io->mode == FILE_MODE_DISK && chunk_size > io->buf_cap) {
+                                chunk_size = io->buf_cap;
+                            }
+                            const unsigned char* chunk_ptr = NULL;
+                            size_t n = 0;
+                            e = io_view_at(io, offset, 1, chunk_size, &chunk_ptr, &n);
                             if (e != FISKTA_E_OK) {
                                 break;
                             }
                             if (n == 0) {
                                 break;
                             }
-                            e = emit_output(io->buf, n, cfg);
+                            e = emit_output(chunk_ptr, n, cfg);
                             if (e != FISKTA_E_OK) {
                                 break;
                             }
@@ -1009,9 +1011,16 @@ static int run_loop(const FisktaProgram* prog, File* io,
                 break;
             }
             if (loop_state.idle_timeout_ms > 0) {
+                // Flush any buffered output before sleeping on idle
+                if (!config->output_callback && fflush(stdout) != 0) {
+                    error_set(FISKTA_E_IO, -1, "write error on stdout");
+                    loop_state.exit_code = FISKTA_EXIT_IO;
+                    break;
+                }
                 // -u <positive>: wait or stop based on timeout
                 reason = 0;
                 if (loop_should_wait_or_stop(&loop_state, /*no_new_data=*/true, &reason)) {
+                    io_invalidate_cache(io);
                     continue; // just slept; try again
                 }
                 loop_state.exit_reason = reason; // 0 => idle stop, FISKTA_EXIT_TIMEOUT => exec timeout
@@ -1027,19 +1036,24 @@ static int run_loop(const FisktaProgram* prog, File* io,
             lo, hi, config);
 
         loop_commit(&loop_state, hi, iteration, config->ignore_loop_failures);
-        if (!config->output_callback && fflush(stdout) != 0) {
-            error_set(FISKTA_E_IO, -1, "write error on stdout");
-            loop_state.exit_code = FISKTA_EXIT_IO;
-            break;
+
+        bool will_stop = !loop_state.enabled || loop_state.exit_code != 0;
+        if (!config->output_callback && (will_stop || loop_state.loop_ms > 0)) {
+            if (fflush(stdout) != 0) {
+                error_set(FISKTA_E_IO, -1, "write error on stdout");
+                loop_state.exit_code = FISKTA_EXIT_IO;
+                break;
+            }
         }
 
-        if (!loop_state.enabled || loop_state.exit_code) {
+        if (will_stop) {
             break;
         }
 
         // Throttle between iterations
         if (loop_state.loop_ms > 0) {
             sleep_msec(loop_state.loop_ms);
+            io_invalidate_cache(io);
         }
         // Honor --for (exec timeout)
         reason = 0;
@@ -1047,6 +1061,11 @@ static int run_loop(const FisktaProgram* prog, File* io,
         if ((loop_state.exit_reason = reason) != 0) {
             break;
         }
+    }
+
+    if (!config->output_callback && loop_state.exit_code == 0 && fflush(stdout) != 0) {
+        error_set(FISKTA_E_IO, -1, "write error on stdout");
+        loop_state.exit_code = FISKTA_EXIT_IO;
     }
 
     if (loop_state.exit_code) {

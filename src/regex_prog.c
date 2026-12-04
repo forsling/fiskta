@@ -1598,6 +1598,232 @@ static enum FisktaErr compile_atom(ReB* b, FisktaString pat, size_t* i_inout, bo
     return FISKTA_E_OK;
 }
 
+/**************************
+ * PREFILTER ANALYSIS     *
+ **************************/
+
+static void analyze_prog(FisktaReProg* prog)
+{
+    prog->is_literal = 0;
+    prog->anchored_bol = 0;
+    prog->no_newline = 0;
+    prog->has_start_set = 0;
+    prog->start_byte_count = 0;
+    memset(prog->start_byte_list, 0, sizeof(prog->start_byte_list));
+    memset(prog->start_bytes, 0, sizeof(prog->start_bytes));
+    prog->req_lit_len = 0;
+    prog->req_lit_is_prefix = 0;
+
+    if (!prog->ins || prog->nins <= 0) {
+        return;
+    }
+
+    const ReInst* ins = prog->ins;
+    const int nins = prog->nins;
+
+    prog->anchored_bol = (ins[0].op == RI_BOL) ? 1 : 0;
+
+    // 1. Check no_newline and is_literal
+    unsigned char no_nl = 1;
+    unsigned char all_char = (nins >= 2 && ins[nins - 1].op == RI_MATCH) ? 1 : 0;
+    for (int pc = 0; pc < nins; ++pc) {
+        if (pc < nins - 1 && ins[pc].op != RI_CHAR) {
+            all_char = 0;
+        }
+        if (ins[pc].op == RI_CHAR && ins[pc].ch == '\n') {
+            no_nl = 0;
+        } else if (ins[pc].op == RI_CLASS) {
+            int ci = ins[pc].cls_idx;
+            if (ci < 0 || ci >= prog->nclasses
+                || ((prog->classes[ci].bits['\n' >> 3] >> ('\n' & 7)) & 1)) {
+                no_nl = 0;
+            }
+        }
+    }
+    prog->no_newline = no_nl;
+
+    // 2. Extract mandatory contiguous literal runs (vertex-cut dominator sweep)
+    int max_fwd = 0;
+    bool at_prefix = true;
+    int best_pre_pc = -1;
+    int best_pre_len = 0;
+    int best_in_pc = -1;
+    int best_in_len = 0;
+
+    for (int pc = 0; pc < nins; ++pc) {
+        if (ins[pc].op == RI_MATCH) {
+            break;
+        }
+        if (max_fwd <= pc && ins[pc].op == RI_CHAR) {
+            int run_start = pc;
+            while (pc < nins && ins[pc].op == RI_CHAR) {
+                pc++;
+            }
+            int run_len = pc - run_start;
+            if (at_prefix) {
+                best_pre_pc = run_start;
+                best_pre_len = run_len;
+            } else if (run_len > best_in_len) {
+                best_in_pc = run_start;
+                best_in_len = run_len;
+            }
+            at_prefix = false;
+            pc--;
+            continue;
+        }
+        if (ins[pc].op != RI_BOL) {
+            at_prefix = false;
+        }
+        if (ins[pc].op == RI_SPLIT) {
+            if (ins[pc].x > max_fwd) {
+                max_fwd = ins[pc].x;
+            }
+            if (ins[pc].y > max_fwd) {
+                max_fwd = ins[pc].y;
+            }
+        } else if (ins[pc].op == RI_JMP) {
+            if (ins[pc].x > max_fwd) {
+                max_fwd = ins[pc].x;
+            }
+        }
+    }
+
+    int chosen_pc = -1;
+    int chosen_len = 0;
+    unsigned char chosen_is_prefix = 0;
+    if (prog->no_newline) {
+        if (best_in_len > best_pre_len) {
+            chosen_pc = best_in_pc;
+            chosen_len = best_in_len;
+            chosen_is_prefix = 0;
+        } else if (best_pre_len > 0) {
+            chosen_pc = best_pre_pc;
+            chosen_len = best_pre_len;
+            chosen_is_prefix = 1;
+        }
+    } else {
+        if (best_pre_len > 0) {
+            chosen_pc = best_pre_pc;
+            chosen_len = best_pre_len;
+            chosen_is_prefix = 1;
+        } else if (best_in_len > 0) {
+            chosen_pc = best_in_pc;
+            chosen_len = best_in_len;
+            chosen_is_prefix = 0;
+        }
+    }
+
+    if (chosen_len > 0) {
+        int store_len = chosen_len > RE_PREFILTER_LIT_MAX ? RE_PREFILTER_LIT_MAX : chosen_len;
+        for (int k = 0; k < store_len; ++k) {
+            prog->req_lit[k] = ins[chosen_pc + k].ch;
+        }
+        prog->req_lit_len = (unsigned char)store_len;
+        prog->req_lit_is_prefix = chosen_is_prefix;
+        unsigned char overlap = 0;
+        for (int k = 1; k < store_len; ++k) {
+            if (memcmp(prog->req_lit, prog->req_lit + k, (size_t)(store_len - k)) == 0) {
+                overlap = 1;
+                break;
+            }
+        }
+        prog->lit_can_overlap = overlap;
+    }
+
+    if (all_char && nins - 1 <= RE_PREFILTER_LIT_MAX) {
+        prog->is_literal = 1;
+    }
+
+    // 3. Compute exact first-byte bitmap from epsilon closure of pc = 0
+    if (nins <= 2048) {
+        unsigned char visited[256];
+        memset(visited, 0, sizeof(visited));
+        int stack[256];
+        int sp = 0;
+        stack[sp++] = 0;
+        bool ok = true;
+
+        while (sp > 0 && ok) {
+            int pc = stack[--sp];
+            if (pc < 0 || pc >= nins) {
+                continue;
+            }
+            if ((visited[pc >> 3] >> (pc & 7)) & 1) {
+                continue;
+            }
+            visited[pc >> 3] |= (unsigned char)(1U << (pc & 7));
+
+            switch (ins[pc].op) {
+            case RI_CHAR:
+                prog->start_bytes[ins[pc].ch >> 3] |= (unsigned char)(1U << (ins[pc].ch & 7));
+                break;
+            case RI_CLASS: {
+                int ci = ins[pc].cls_idx;
+                if (ci < 0 || ci >= prog->nclasses) {
+                    ok = false;
+                } else {
+                    for (int k = 0; k < 32; ++k) {
+                        prog->start_bytes[k] |= prog->classes[ci].bits[k];
+                    }
+                }
+                break;
+            }
+            case RI_ANY:
+            case RI_MATCH:
+                // RI_ANY matches 255 bytes (not worth skipping); RI_MATCH means nullable.
+                ok = false;
+                break;
+            case RI_SPLIT:
+                if (sp + 2 > 256) {
+                    ok = false;
+                } else {
+                    stack[sp++] = ins[pc].y;
+                    stack[sp++] = ins[pc].x;
+                }
+                break;
+            case RI_JMP:
+                if (sp + 1 > 256) {
+                    ok = false;
+                } else {
+                    stack[sp++] = ins[pc].x;
+                }
+                break;
+            case RI_BOL:
+            case RI_EOL:
+            case RI_COUNTER_RESET:
+            case RI_COUNTER_INC:
+            case RI_COUNTER_CHECK:
+            case RI_COUNTER_CHECK_MIN:
+                if (sp + 1 > 256) {
+                    ok = false;
+                } else {
+                    stack[sp++] = pc + 1;
+                }
+                break;
+            default:
+                ok = false;
+                break;
+            }
+        }
+
+        if (ok) {
+            int count = 0;
+            for (int b = 0; b < 256; ++b) {
+                if ((prog->start_bytes[b >> 3] >> (b & 7)) & 1) {
+                    if (count < 4) {
+                        prog->start_byte_list[count] = (unsigned char)b;
+                    }
+                    count++;
+                }
+            }
+            if (count > 0 && count < 256) {
+                prog->has_start_set = 1;
+                prog->start_byte_count = (unsigned char)(count > 255 ? 255 : count);
+            }
+        }
+    }
+}
+
 /**************
  * PUBLIC API *
  **************/
@@ -1673,12 +1899,16 @@ enum FisktaErr re_compile_into(FisktaString pattern,
         return e;
     }
 
+    memset(out, 0, sizeof(*out));
     out->ins = b.ins;
     out->nins = b.nins;
     out->classes = b.cls;
     out->nclasses = b.ncls;
     out->counter_count = b.next_counter_id;
     out->has_lazy = b.has_lazy;
+    if (out->ins) {
+        analyze_prog(out);
+    }
 
     if (ins_used) {
         *ins_used = ins_start + b.nins;

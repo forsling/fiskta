@@ -56,6 +56,11 @@ typedef struct {
 #define MAX_RE_COUNTERS 16
 #endif
 
+// Maximum length of compile-time extracted required literal for prefiltering.
+#ifndef RE_PREFILTER_LIT_MAX
+#define RE_PREFILTER_LIT_MAX 32
+#endif
+
 //   - Counter array:  counter_count integers per thread (max MAX_RE_COUNTERS=16)
 //
 // Fields:
@@ -69,6 +74,19 @@ typedef struct FisktaReProg {
     int nclasses;
     int counter_count; // Number of counters used (0 if none)
     unsigned char has_lazy; // 1 if pattern contains lazy quantifiers
+
+    // Compile-time prefilter metadata (computed when ins != NULL)
+    unsigned char is_literal; // 1 if entire pattern is RI_CHAR[0..nins-2] + RI_MATCH
+    unsigned char anchored_bol; // 1 if pc=0 is RI_BOL (matches only at BOL)
+    unsigned char no_newline; // 1 if no instruction can consume '\n'
+    unsigned char has_start_set; // 1 if every match begins with a byte in start_bytes[]
+    unsigned char start_byte_count; // Number of set bits in start_bytes (clamped to 255)
+    unsigned char start_byte_list[4]; // Exact start bytes when start_byte_count <= 3
+    unsigned char start_bytes[32]; // 256-bit bitmap of possible first consumed bytes
+    unsigned char req_lit_len; // Length of guaranteed literal substring (0..RE_PREFILTER_LIT_MAX)
+    unsigned char req_lit_is_prefix; // 1 if req_lit occurs at match start (after optional ^)
+    unsigned char lit_can_overlap; // 1 if req_lit has a non-empty proper prefix==suffix
+    unsigned char req_lit[RE_PREFILTER_LIT_MAX];
 } FisktaReProg;
 
 // Compile pattern into preallocated pools; appends instructions/classes to the pools.
